@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Callable, Generator
 
 import sentry_sdk
@@ -25,12 +26,14 @@ if TYPE_CHECKING:
     import celery.app.control
     from celery.result import AsyncResult
     from kombu.connection import Connection
-    from kombu.transport.redis import Channel
 
 logger = logging.getLogger(__name__)
 
 CELERY_BOOST_TRACKING_TTL = getattr(settings, "CELERY_BOOST_TRACKING_TTL", 86400 * 2)
 CELERY_BOOST_TRACKING_KEY_PREFIX = getattr(settings, "CELERY_BOOST_TRACKING_KEY_PREFIX", "celery:task:tracking")
+CELERY_BOOST_REDIS_URL = getattr(settings, "CELERY_BOOST_REDIS_URL", None)
+
+_REDIS_TRANSPORTS = {"redis", "rediss", "sentinel"}
 
 
 APP_LABEL = "app_label"
@@ -143,6 +146,51 @@ class CeleryTaskModel(models.Model):
             cls._celery_app = app
         return cls._celery_app
 
+    @classproperty
+    def broker_uses_redis(cls) -> bool:  # noqa
+        """Return True when the configured broker uses a Redis transport."""
+        try:
+            transport = (cls.celery_app.conf.broker_url or "").split(":", 1)[0].lower()
+        except Exception:
+            return False
+        return transport in _REDIS_TRANSPORTS
+
+    @classmethod
+    @contextmanager
+    def _broker_redis_client(cls):
+        """Yield the broker Redis client. Requires a Redis broker transport."""
+        with cls.celery_app.pool.acquire(block=True) as conn:
+            client = getattr(conn.default_channel, "client", None)
+            if client is None:
+                raise RuntimeError("Redis broker client is not available for this broker transport.")
+            yield client
+
+    @classmethod
+    @contextmanager
+    def _tracking_client(cls):
+        """Yield a Redis client for tracking data.
+
+        Uses the broker Redis connection when available (backward compatible).
+        Otherwise uses ``CELERY_BOOST_REDIS_URL``.
+        """
+        if cls.broker_uses_redis:
+            with cls._broker_redis_client() as client:
+                yield client
+            return
+
+        url = CELERY_BOOST_REDIS_URL or getattr(settings, "CELERY_BOOST_REDIS_URL", None)
+        if not url:
+            raise RuntimeError(
+                "Task tracking/cancellation requires Redis. Configure CELERY_BOOST_REDIS_URL or use a Redis broker."
+            )
+        from kombu import Connection
+
+        with Connection(url) as conn:
+            client = getattr(conn.default_channel, "client", None)
+            if client is None:
+                raise RuntimeError("CELERY_BOOST_REDIS_URL must point to a Redis transport for tracking support.")
+            yield client
+
     @property
     def celery_task_name(self):  # pragma: no cover
         return self.default_celery_task_name
@@ -181,26 +229,47 @@ class CeleryTaskModel(models.Model):
 
     @classmethod
     def get_queue_entries(cls):
-        with cls.celery_app.pool.acquire(block=True) as conn:
-            return conn.default_channel.client.lrange(cls.celery_task_queue, 0, -1)
+        """Return queued broker messages.
+
+        Only supported for Redis brokers. Returns an empty list for unsupported brokers.
+        """
+        if not cls.broker_uses_redis:
+            return []
+        with cls._broker_redis_client() as client:
+            return client.lrange(cls.celery_task_queue, 0, -1)
 
     @classmethod
     def get_queue_size(cls) -> "int":
-        with cls.celery_app.pool.acquire(block=True) as conn:
-            return int(conn.default_channel.client.llen(cls.celery_task_queue))
+        """Return the number of messages in the task queue.
+
+        Uses Redis ``LLEN`` for Redis brokers. For AMQP brokers, attempts a passive
+        queue declare to read ``message_count`` and returns 0 if unavailable.
+        """
+        if cls.broker_uses_redis:
+            with cls._broker_redis_client() as client:
+                return int(client.llen(cls.celery_task_queue))
+        try:
+            with cls.celery_app.pool.acquire(block=True) as conn:
+                channel = conn.default_channel
+                queue = channel.queue_declare(queue=cls.celery_task_queue, passive=True)
+                return int(getattr(queue, "message_count", 0) or 0)
+        except Exception as e:
+            logger.debug("Unable to determine queue size for non-Redis broker: %s", e)
+            return 0
 
     @property
     def queue_position(self) -> int:
         """Return the position of the current task in the queue.
 
         Returns:
-            int task position in queue
-
+            Task position in queue, or 0 when unavailable/not queued/unsupported.
         """
-        if self.is_terminated():
+        if self.is_terminated() or not self.curr_async_result_id:
             return 0
-        with self.celery_app.pool.acquire(block=True) as conn:
-            tasks = conn.default_channel.client.lrange(self.celery_task_queue, 0, -1)
+        if not self.broker_uses_redis:
+            return 0
+        with self._broker_redis_client() as client:
+            tasks = client.lrange(self.celery_task_queue, 0, -1)
         for i, task in enumerate(reversed(tasks), 1):
             j = json.loads(task)
             if j["headers"]["id"] == self.curr_async_result_id:
@@ -209,32 +278,35 @@ class CeleryTaskModel(models.Model):
 
     @classmethod
     def celery_queue_entries(cls) -> "Generator":
-        with cls.celery_app.pool.acquire(block=True) as conn:
-            yield from conn.default_channel.client.lrange(cls.celery_task_queue, 0, -1)
+        """Yield queued broker messages. Redis brokers only."""
+        if not cls.broker_uses_redis:
+            return
+            yield  # pragma: no cover
+        with cls._broker_redis_client() as client:
+            yield from client.lrange(cls.celery_task_queue, 0, -1)
 
     @classmethod
     def celery_queue_info(cls) -> "dict[str, int]":
         """Return information about the queue.
 
         Returns:
-            Dictionary with size,pending, canceled, revoked tasks
-
+            Dictionary with size, pending, canceled, revoked tasks.
+            ``revoked`` is only tracked for Redis brokers.
         """
-        conn: Connection
-        channel: Channel
-        with cls.celery_app.pool.acquire(block=True) as conn:
-            channel = conn.default_channel
-            size = cls.get_queue_size()
-            revoked = list(channel.client.smembers(cls.celery_task_revoked_queue))
-            pending = size
-            canceled = 0
-
-            return {
-                "size": size,
-                "pending": pending,
-                "canceled": canceled,
-                "revoked": len(revoked),
-            }
+        size = cls.get_queue_size()
+        revoked = 0
+        if cls.broker_uses_redis:
+            try:
+                with cls._broker_redis_client() as client:
+                    revoked = len(list(client.smembers(cls.celery_task_revoked_queue)))
+            except Exception as e:
+                logger.debug("Unable to read revoked queue info: %s", e)
+        return {
+            "size": size,
+            "pending": size,
+            "canceled": 0,
+            "revoked": revoked,
+        }
 
     @property
     def async_result(self) -> "AsyncResult|None":
@@ -306,10 +378,16 @@ class CeleryTaskModel(models.Model):
         return import_string(cls.celery_task_name)
 
     def is_queued(self) -> bool:
-        """Check if the job is queued."""
+        """Check if the job is queued.
+
+        For Redis brokers this scans the queue list. For non-Redis brokers queue
+        membership cannot be reliably inspected, so this returns ``False``.
+        """
+        if not self.broker_uses_redis:
+            return False
         try:
-            with self.celery_app.pool.acquire(block=True) as conn:
-                tasks = conn.default_channel.client.lrange(self.celery_task_queue, 0, -1)
+            with self._broker_redis_client() as client:
+                tasks = client.lrange(self.celery_task_queue, 0, -1)
             for task in tasks:
                 j = json.loads(task)
                 if j["headers"]["id"] == self.curr_async_result_id:
@@ -340,10 +418,13 @@ class CeleryTaskModel(models.Model):
             if self.curr_async_result_id:
                 result = self.async_result.state
                 if result == self.PENDING:
-                    if self.is_queued():
-                        result = self.QUEUED
-                    else:
-                        result = self.MISSING
+                    if self.broker_uses_redis:
+                        if self.is_queued():
+                            result = self.QUEUED
+                        else:
+                            result = self.MISSING
+                    # Non-Redis brokers cannot reliably prove queue membership;
+                    # keep Celery's PENDING instead of reporting MISSING.
             else:
                 result = self.NOT_SCHEDULED
             return result
@@ -410,22 +491,30 @@ class CeleryTaskModel(models.Model):
     def terminate(self, wait=False, timeout=None) -> str:
         """Revoke the task. Does not need Running workers."""
         if self.task_status in ["QUEUED", "PENDING"]:
-            with self.celery_app.pool.acquire(block=True) as conn:
-                conn.default_channel.client.sadd(
-                    self.celery_task_revoked_queue,
-                    self.curr_async_result_id,
-                    self.curr_async_result_id,
-                )
-                # removes the task from the queue
-                for task_json in self.celery_queue_entries():
-                    task = json.loads(task_json)
-                    try:
-                        if task.get("headers").get("id") == self.curr_async_result_id:  # pragma: no branch
-                            conn.default_channel.client.lrem(self.celery_task_queue, 1, task_json)
-                            break
-                    except AttributeError:  # pragma: no cover
-                        pass
-                conn.default_channel.client.delete(f"celery-task-meta-{self.curr_async_result_id}")
+            if self.broker_uses_redis:
+                with self._broker_redis_client() as client:
+                    client.sadd(
+                        self.celery_task_revoked_queue,
+                        self.curr_async_result_id,
+                        self.curr_async_result_id,
+                    )
+                    # removes the task from the queue
+                    for task_json in self.celery_queue_entries():
+                        task = json.loads(task_json)
+                        try:
+                            if task.get("headers").get("id") == self.curr_async_result_id:  # pragma: no branch
+                                client.lrem(self.celery_task_queue, 1, task_json)
+                                break
+                        except AttributeError:  # pragma: no cover
+                            pass
+                    client.delete(f"celery-task-meta-{self.curr_async_result_id}")
+            else:
+                # AMQP brokers cannot surgically remove a queued message.
+                # Revoke so the worker discards it on delivery.
+                if self.async_result:
+                    self.async_result.revoke(wait=wait, timeout=timeout)
+                elif self.curr_async_result_id:
+                    self.celery_app.control.revoke(self.curr_async_result_id)
             self.curr_async_result_id = None
             st = self.CANCELED
         elif self.async_result:
@@ -455,8 +544,7 @@ class CeleryTaskModel(models.Model):
         if not self.curr_async_result_id:
             return
 
-        with self.celery_app.pool.acquire(block=True) as conn:
-            client = conn.default_channel.client
+        with self._tracking_client() as client:
             key = self._get_tracking_key()
             client.hset(key, field, value)
             client.expire(key, CELERY_BOOST_TRACKING_TTL)
@@ -481,8 +569,7 @@ class CeleryTaskModel(models.Model):
         if not self.curr_async_result_id:
             return None
 
-        with self.celery_app.pool.acquire(block=True) as conn:
-            client = conn.default_channel.client
+        with self._tracking_client() as client:
             key = self._get_tracking_key()
 
             if fields:
@@ -524,8 +611,7 @@ class CeleryTaskModel(models.Model):
         if not self.curr_async_result_id:
             return
 
-        with self.celery_app.pool.acquire(block=True) as conn:
-            client = conn.default_channel.client
+        with self._tracking_client() as client:
             key = self._get_tracking_key()
             client.delete(key)
 
@@ -579,10 +665,23 @@ class CeleryTaskModel(models.Model):
 
     @classmethod
     def purge(cls: "type[CeleryTaskModel]") -> None:
-        cls.celery_app.control.purge()
-        with cls.celery_app.pool.acquire(block=True) as conn:
-            conn.default_channel.client.delete(cls.celery_task_queue)
-            conn.default_channel.client.delete(cls.celery_task_revoked_queue)
+        try:
+            cls.celery_app.control.purge()
+        except Exception as e:
+            logger.debug("Unable to purge via Celery control: %s", e)
+        if cls.broker_uses_redis:
+            try:
+                with cls._broker_redis_client() as client:
+                    client.delete(cls.celery_task_queue)
+                    client.delete(cls.celery_task_revoked_queue)
+            except Exception as e:
+                logger.debug("Unable to purge Redis queue keys: %s", e)
+            return
+        try:
+            with cls.celery_app.pool.acquire(block=True) as conn:
+                conn.default_channel.queue_purge(cls.celery_task_queue)
+        except Exception as e:
+            logger.debug("Unable to purge queue for non-Redis broker: %s", e)
 
     @classmethod
     def get_current(cls) -> "CeleryTaskModel | None":

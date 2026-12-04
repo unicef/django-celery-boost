@@ -15,9 +15,12 @@ interchangeable:
 | Action | What it does | Stops a running task? |
 | --- | --- | --- |
 | `revoke()` | Broadcasts a soft Celery revoke and detaches the AsyncResult (`curr_async_result_id` cleared) so the record can be queued again. | No |
-| `terminate()` | Removes a queued task from Redis, or sends a `SIGKILL`-terminate revoke to a running task, then detaches. | Yes |
-| `request_cancellation()` | Sets a Redis flag the task must poll via `is_termination_requested`; the task then calls `cancel()` itself. | Cooperative |
+| `terminate()` | On a Redis broker, removes a queued task from Redis; on an AMQP broker, revokes it so the worker discards it on delivery. For a running task, sends a `SIGKILL`-terminate revoke. Then detaches. | Yes (running); cooperative discard on delivery for queued AMQP tasks |
+| `request_cancellation()` | Sets a tracking-store flag (Redis) the task must poll via `is_termination_requested`; the task then calls `cancel()` itself. | Cooperative |
 | `cancel()` | Called *inside* the task to acknowledge a cancellation request (`local_status = CANCELED`). | N/A |
+
+!!! note "RabbitMQ (AMQP) note"
+    Queue position/entry inspection is Redis-only. On AMQP, `is_queued()`/`queue_position` cannot prove queue membership, so `task_status` keeps Celery's `PENDING` instead of mapping it to `QUEUED`/`MISSING`. Configure `CELERY_BOOST_REDIS_URL` for tracking/cancel when the broker is not Redis.
 
 See [Concurrency and locks](concurrency.md#recovering-a-stuck-task) for the
 worker-loss recovery recipe.

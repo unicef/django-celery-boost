@@ -48,9 +48,10 @@ def reset_queue():
     from demo.models import Job
 
     Job.purge()
-    with Job.celery_app.pool.acquire(block=True) as conn:
-        conn.default_channel.client.delete(CELERY_TASK_DEFAULT_QUEUE)
-        conn.default_channel.client.delete(CELERY_TASK_REVOKED_QUEUE)
+    if Job.broker_uses_redis:
+        with Job._broker_redis_client() as client:
+            client.delete(CELERY_TASK_DEFAULT_QUEUE)
+            client.delete(CELERY_TASK_REVOKED_QUEUE)
 
 
 @pytest.fixture

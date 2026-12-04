@@ -1,3 +1,8 @@
+dev
+---
+* Add baseline RabbitMQ (AMQP) broker support; Redis remains fully supported. On AMQP, queue inspection/position is unavailable, queued `terminate()` revokes the task for discard on delivery (no physical queue removal), and tracking/cancel requires `CELERY_BOOST_REDIS_URL` when the broker is not Redis.
+
+
 0.9.0
 ----------
 * Breaking: `revoke()` now clears `curr_async_result_id` and detaches the AsyncResult (returning `NOT_SCHEDULED`) after broadcasting the revoke, so a task stuck in `STARTED` after worker loss can be queued again
