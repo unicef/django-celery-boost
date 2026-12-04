@@ -6,9 +6,10 @@ django-celery-boost is a small Django Abstract Model that provides some useful m
 Models that represents the "context" of a Celery task.
 
 
-!!! warning
+!!! note "Broker support"
 
-    Currently only Redis backed is supported
+    - **Redis** broker: full support (queue inspection/position, queued-task removal, tracking/cancel).
+    - **RabbitMQ (AMQP)** broker: supported for task dispatch, revoke/terminate, and result inspection. Queue-position/entry inspection is unavailable (AMQP does not expose Redis-style list scanning), queued `terminate()` revokes the task so the worker discards it on delivery (it is not physically removed from the broker queue), and tracking/cancel requires a Redis store (`CELERY_BOOST_REDIS_URL`) when the broker itself is not Redis.
 
 
 ## Features

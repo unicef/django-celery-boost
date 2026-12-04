@@ -30,6 +30,11 @@ Models that represents the "context" of a Celery task.
 - Retrieve task position in the queue
 - Admin integration to inspect task status (running/result/error)
 
+## Broker support
+
+- **Redis**: full support.
+- **RabbitMQ (AMQP)**: supported for dispatch/revoke/terminate/result inspection. Queue position/entry inspection is Redis-only; queued `terminate()` revokes the task for discard on delivery (not physical queue removal). Tracking/cancel on a non-Redis broker requires `CELERY_BOOST_REDIS_URL`.
+
 
 
 ---
