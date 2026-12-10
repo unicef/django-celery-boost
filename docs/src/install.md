@@ -13,6 +13,7 @@ Models that represents the "context" of a Celery task.
       Queue position/entry inspection is unavailable on AMQP, and queued `terminate()` revokes the task so
       the worker discards it on delivery (it is not physically removed from the broker queue).
       For tracking/cancel on a non-Redis broker, configure `CELERY_BOOST_REDIS_URL`.
+      `revoke()`/`terminate()` do not require it: tracking cleanup is skipped when no store is configured.
 
 
 ## Install

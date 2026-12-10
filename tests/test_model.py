@@ -76,6 +76,11 @@ def test_model_get_celery_queue_position(db):
     assert job2.queue_position == 2
 
 
+def test_model_get_celery_queue_position_not_found(db):
+    job1: Job = JobFactory(curr_async_result_id=str(uuid4()))
+    assert job1.queue_position == 0
+
+
 def test_model_queue_info(db):
     job1: Job = JobFactory()
     assert job1.queue_entry == {"id": "NotFound"}

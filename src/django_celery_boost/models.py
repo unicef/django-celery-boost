@@ -47,6 +47,10 @@ class InvalidTaskBase(TypeError):
         )
 
 
+class TrackingNotConfigured(RuntimeError):
+    """Raised when tracking/cancellation is requested without a Redis store."""
+
+
 class CeleryManager:
     pass
 
@@ -180,7 +184,7 @@ class CeleryTaskModel(models.Model):
 
         url = CELERY_BOOST_REDIS_URL or getattr(settings, "CELERY_BOOST_REDIS_URL", None)
         if not url:
-            raise RuntimeError(
+            raise TrackingNotConfigured(
                 "Task tracking/cancellation requires Redis. Configure CELERY_BOOST_REDIS_URL or use a Redis broker."
             )
         from kombu import Connection
@@ -188,7 +192,9 @@ class CeleryTaskModel(models.Model):
         with Connection(url) as conn:
             client = getattr(conn.default_channel, "client", None)
             if client is None:
-                raise RuntimeError("CELERY_BOOST_REDIS_URL must point to a Redis transport for tracking support.")
+                raise TrackingNotConfigured(
+                    "CELERY_BOOST_REDIS_URL must point to a Redis transport for tracking support."
+                )
             yield client
 
     @property
@@ -607,13 +613,21 @@ class CeleryTaskModel(models.Model):
         return "Unknown"
 
     def clear_tracking_info(self) -> None:
-        """Remove tracking data from Redis."""
+        """Remove tracking data from Redis, if a tracking store is configured.
+
+        Tracking cleanup is best-effort: on a non-Redis broker without
+        ``CELERY_BOOST_REDIS_URL`` there is nothing to clean up, and callers such
+        as :meth:`revoke` must keep working.
+        """
         if not self.curr_async_result_id:
             return
 
-        with self._tracking_client() as client:
-            key = self._get_tracking_key()
-            client.delete(key)
+        try:
+            with self._tracking_client() as client:
+                key = self._get_tracking_key()
+                client.delete(key)
+        except TrackingNotConfigured:
+            logger.debug("No tracking store configured; skipping tracking cleanup")
 
     def request_cancellation(self) -> bool:
         """Request cooperative cancellation of a running task.

@@ -11,7 +11,7 @@ from django.http.response import HttpResponseRedirect
 from django.shortcuts import render
 from django.urls import reverse
 
-from django_celery_boost.models import CeleryTaskModel
+from django_celery_boost.models import CeleryTaskModel, TrackingNotConfigured
 from django_celery_boost.utils import get_flower_address
 
 
@@ -213,12 +213,20 @@ class CeleryTaskModelAdmin(ExtraButtonsMixin, admin.ModelAdmin):
         ctx = self.get_common_context(request, pk, title=f"Confirm cancel request for {obj}")
 
         def doit(request: "HttpRequest") -> HttpResponseRedirect:
-            result = obj.request_cancellation()
             redirect_url = reverse(
                 "%s:%s_%s_change" % (self.admin_site.name, obj._meta.app_label, obj._meta.model_name),
                 args=(obj.pk,),
                 current_app=self.admin_site.name,
             )
+            try:
+                result = obj.request_cancellation()
+            except TrackingNotConfigured:
+                self.message_user(
+                    request,
+                    "Graceful cancellation requires CELERY_BOOST_REDIS_URL.",
+                    messages.ERROR,
+                )
+                return HttpResponseRedirect(redirect_url)
             if result:
                 self.message_user(request, "Graceful termination requested.", messages.SUCCESS)
             else:

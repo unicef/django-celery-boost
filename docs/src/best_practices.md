@@ -20,7 +20,7 @@ interchangeable:
 | `cancel()` | Called *inside* the task to acknowledge a cancellation request (`local_status = CANCELED`). | N/A |
 
 !!! note "RabbitMQ (AMQP) note"
-    Queue position/entry inspection is Redis-only. On AMQP, `is_queued()`/`queue_position` cannot prove queue membership, so `task_status` keeps Celery's `PENDING` instead of mapping it to `QUEUED`/`MISSING`. Configure `CELERY_BOOST_REDIS_URL` for tracking/cancel when the broker is not Redis.
+    Queue position/entry inspection is Redis-only. On AMQP, `is_queued()`/`queue_position` cannot prove queue membership, so `task_status` keeps Celery's `PENDING` instead of mapping it to `QUEUED`/`MISSING`. Configure `CELERY_BOOST_REDIS_URL` for tracking/cancel when the broker is not Redis. `revoke()`/`terminate()` do not require it; tracking cleanup is skipped when no store is configured.
 
 See [Concurrency and locks](concurrency.md#recovering-a-stuck-task) for the
 worker-loss recovery recipe.
