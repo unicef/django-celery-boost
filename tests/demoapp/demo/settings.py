@@ -135,6 +135,7 @@ CELERY_BROKER_VISIBILITY_VAR = os.environ.get("CELERY_VISIBILITY_TIMEOUT", 5)
 CELERY_TASK_ACKS_LATE = True
 CELERY_TASK_ALWAYS_EAGER = False
 CELERY_TASK_DEFAULT_QUEUE = os.environ.get("CELERY_TASK_DEFAULT_QUEUE", "demo_queue")
+CELERY_TASK_DEFAULT_QUEUE_TYPE = os.environ.get("CELERY_TASK_DEFAULT_QUEUE_TYPE", "classic")
 CELERY_TASK_REVOKED_QUEUE = os.environ.get("CELERY_TASK_REVOKED_QUEUE", "demo_revoked")
 CELERY_TASK_EAGER_PROPAGATES = True
 CELERY_TASK_IGNORE_RESULT = False
@@ -157,3 +158,12 @@ CELERY_BROKER_CONNECTION_RETRY = False
 CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = False
 
 CELERY_BOOST_FLOWER = "http://127.0.0.1:5555"
+
+if os.environ.get("CACHE_LOCATION"):
+    # a cache shared between processes (needed for tracking on non Redis brokers)
+    CACHES = {
+        "default": {
+            "BACKEND": "django.core.cache.backends.redis.RedisCache",
+            "LOCATION": os.environ["CACHE_LOCATION"],
+        }
+    }

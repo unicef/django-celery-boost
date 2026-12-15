@@ -38,6 +38,9 @@ def celery_config():
     return {
         "broker_url": os.environ["CELERY_BROKER_URL"],
         "result_backend": os.environ.get("CELERY_RESULT_BACKEND", os.environ["CELERY_BROKER_URL"]),
+        "task_default_queue": os.environ["CELERY_TASK_DEFAULT_QUEUE"],
+        "task_default_queue_type": os.environ.get("CELERY_TASK_DEFAULT_QUEUE_TYPE", "classic"),
+        "task_track_started": True,
     }
 
 
@@ -269,7 +272,6 @@ def test_amqp_terminate_queued_task_is_skipped_by_worker(transactional_db, celer
     with start_worker(
         celery_app,
         pool="solo",
-        queues=[Job.celery_task_queue],
         perform_ping_check=False,
         shutdown_timeout=60,
     ):
@@ -278,3 +280,19 @@ def test_amqp_terminate_queued_task_is_skipped_by_worker(transactional_db, celer
 
     terminated.refresh_from_db()
     assert terminated.name == "terminated"
+
+
+def test_progress_and_cooperative_cancellation(transactional_db, celery_app, celery_worker, reset_queue):
+    """Progress is tracked by the running task and a cancellation request stops it (any broker)."""
+    job: Job = JobFactory(name="track", op="track", value=60)
+    job.queue()
+
+    wait_for(lambda: (job.get_tracking_info("progress") or {}).get("progress", "0") not in ("0", ""), timeout=30)
+    assert job.get_tracking_info("total") == {"total": "60"}
+    assert job.progress.endswith("/60")
+
+    assert job.request_cancellation()
+    wait_for(lambda: Job.objects.get(pk=job.pk).local_status == Job.CANCELED, timeout=30)
+    assert job.async_result.get(timeout=15) == "canceled"
+    # cancel() cleans the tracking data
+    wait_for(lambda: job.get_tracking_info() is None)

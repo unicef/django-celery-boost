@@ -231,3 +231,30 @@ def test_str(db):
 
     async_job3 = AsyncJobModelFactory()
     assert str(async_job3) == f"Background Job #{async_job3.pk}"
+
+
+def test_queue_position_terminated(db):
+    job1: Job = JobFactory()
+    job1.queue()
+    with mock.patch("demo.models.Job.is_terminated", return_value=True):
+        assert job1.queue_position == 0
+
+
+def test_started_missing_key(db):
+    job1: Job = JobFactory()
+    with mock.patch("demo.models.Job.task_info", new_callable=PropertyMock, return_value={}):
+        assert job1.started == "="
+    with mock.patch("demo.models.Job.task_info", new_callable=PropertyMock, return_value={"started_at": 5}):
+        assert job1.started == 5
+
+
+def test_log_task_action(db):
+    job1: Job = JobFactory()
+    job1.log_task_action("queued", "admin")
+    job1.refresh_from_db()
+    assert list(job1.celery_history.values()) == ["queued by admin"]
+
+
+def test_async_job_unknown_type(db):
+    job: AsyncJobModelFactory = AsyncJobModelFactory(type="OTHER", action="demo.tasks.echo")
+    assert job.execute() is None

@@ -69,3 +69,7 @@ def test_admin_inspect_renders_flower_link(django_app, std_user):
             res = django_app.get(url, user=std_user)
     assert res.status_code == 200
     assert "/flower/task/" in res.text
+
+
+def test_get_flower_address_empty_value_uses_default():
+    assert get_flower_address(value="") == "/flower"

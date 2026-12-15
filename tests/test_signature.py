@@ -26,3 +26,13 @@ def test_cannot_create_signature_without_correct_base_task() -> None:
     with pytest.raises(InvalidTaskBase):
         job = cast(Job, JobFactory())
         job.s()
+
+
+def test_signature_apply_runs_eagerly(settings) -> None:
+    settings.CELERY_TASK_ALWAYS_EAGER = True
+    settings.CELERY_TASK_STORE_EAGER_RESULT = True
+    job = cast(AddToJob, AddToJobFactory(value=1))
+    result = job.signature().apply(args=(10,))
+    assert result.get() == 11
+    job.refresh_from_db()
+    assert job.curr_async_result_id == result.id

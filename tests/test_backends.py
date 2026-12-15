@@ -31,7 +31,9 @@ def memory_app():
 @pytest.fixture
 def kombu_backend(memory_app):
     caches["default"].clear()
-    return KombuBackend(memory_app)
+    backend = KombuBackend(memory_app)
+    backend.purge("boost_memory")  # memory transport state is process wide
+    return backend
 
 
 def put_message(app: Celery, queue: str, body: dict | None = None) -> None:
@@ -220,6 +222,7 @@ def test_model_on_generic_backend(db, memory_app):
     from demo.factories import JobFactory
 
     caches["default"].clear()
+    KombuBackend(memory_app).purge(Job.celery_task_queue)  # memory transport state is process wide
     with mock.patch.object(Job, "_celery_app", memory_app):
         job = JobFactory()
         job.curr_async_result_id = str(uuid4())
@@ -244,3 +247,144 @@ def test_model_on_generic_backend(db, memory_app):
         assert Job.celery_queue_info() == {"size": 1, "pending": 1, "canceled": 0, "revoked": 0}
         Job.purge()
         assert Job.get_queue_size() == 0
+
+
+# -- Redis only: parts of the Redis backend not exercised through the models --------
+
+
+@pytest.mark.redis_only
+def test_redis_store_set_operations():
+    store = backends.RedisStore(Job.celery_app)
+    key = f"t:{uuid4()}"
+    assert store.set_count(key) == 0
+    store.set_add(key, "a")
+    store.set_add(key, "b")
+    assert store.set_count(key) == 2
+    store.set_clear(key)
+    assert store.set_count(key) == 0
+
+
+@pytest.mark.redis_only
+def test_redis_backend_discard_queued_unknown_task(db):
+    from demo.factories import JobFactory
+
+    job = JobFactory()
+    job.queue()
+    other = JobFactory()
+    other.queue()
+    backend = Job.queue_backend
+    assert backend.queue_size(Job.celery_task_queue) == 2
+
+    backend.discard_queued(Job.celery_task_queue, Job.celery_task_revoked_queue, str(uuid4()))
+
+    # nothing removed, the id is only recorded as revoked
+    assert backend.queue_size(Job.celery_task_queue) == 2
+    assert backend.revoked_count(Job.celery_task_revoked_queue) == 1
+    assert backend.is_revoked(job.curr_async_result_id) is False
+
+
+# -- error handling of the generic backend ----------------------------------------------
+
+
+class ChannelGone(Exception):
+    pass
+
+
+@pytest.fixture
+def missing_queue(kombu_backend):
+    """Make every broker call fail like a passive declare of an undeclared queue."""
+    channel = mock.Mock()
+    channel.queue_declare.side_effect = ChannelGone
+    channel.queue_purge.side_effect = ChannelGone
+    conn = mock.Mock(channel_errors=(ChannelGone,))
+    conn.channel.return_value = channel
+    pool = mock.MagicMock()
+    pool.acquire.return_value.__enter__.return_value = conn
+    with mock.patch.object(type(kombu_backend.app), "pool", new_callable=mock.PropertyMock, return_value=pool):
+        yield channel
+
+
+def test_kombu_missing_queue(kombu_backend, missing_queue):
+    assert kombu_backend.queue_size("nope") == 0
+    kombu_backend.purge("nope")
+    assert missing_queue.close.called
+
+
+def test_kombu_channel_close_error_is_ignored(kombu_backend, missing_queue):
+    missing_queue.close.side_effect = OSError
+    assert kombu_backend.queue_size("nope") == 0
+
+
+def test_base_backend_is_revoked_defaults_to_false(memory_app):
+    class Minimal(backends.QueueBackend):
+        def queue_size(self, queue):
+            return 0
+
+        def purge(self, queue):
+            pass
+
+        def discard_queued(self, queue, revoked_key, task_id):
+            pass
+
+    backend = Minimal(memory_app)
+    assert backend.is_revoked("x") is False
+    assert backend.queue_entries("q") == []
+
+
+# -- models on a generic backend --------------------------------------------------------
+
+
+@pytest.fixture
+def generic_job(db, memory_app):
+    from demo.factories import JobFactory
+
+    caches["default"].clear()
+    KombuBackend(memory_app).purge(Job.celery_task_queue)  # memory transport state is process wide
+    with mock.patch.object(Job, "_celery_app", memory_app):
+        job = JobFactory()
+        job.curr_async_result_id = str(uuid4())
+        job.save()
+        yield job
+
+
+@pytest.mark.parametrize(
+    ("state", "revoked", "size", "expected"),
+    [
+        ("PENDING", False, 1, True),
+        ("PENDING", False, 0, False),
+        ("PENDING", True, 1, False),
+        ("STARTED", False, 1, False),
+    ],
+)
+def test_generic_is_queued(generic_job, memory_app, state, revoked, size, expected):
+    if revoked:
+        Job.queue_backend.discard_queued(
+            Job.celery_task_queue, Job.celery_task_revoked_queue, generic_job.curr_async_result_id
+        )
+    for _ in range(size):
+        put_message(memory_app, Job.celery_task_queue)
+    with mock.patch("celery.result.AsyncResult.state", new_callable=mock.PropertyMock, return_value=state):
+        assert generic_job.is_queued() is expected
+        if state == "PENDING" and not revoked:
+            assert generic_job.task_status == (Job.QUEUED if size else Job.MISSING)
+
+
+def test_generic_is_queued_without_task(generic_job):
+    generic_job.curr_async_result_id = None
+    assert generic_job.is_queued() is False
+
+
+def test_generic_terminate_queued_task(generic_job, memory_app):
+    task_id = generic_job.curr_async_result_id
+    put_message(memory_app, Job.celery_task_queue)
+    with mock.patch("celery.result.AsyncResult.state", new_callable=mock.PropertyMock, return_value="PENDING"):
+        assert generic_job.terminate() == Job.CANCELED
+
+    assert generic_job.curr_async_result_id is None
+    assert Job.queue_backend.is_revoked(task_id)
+    # the message stays in the queue, a worker discards it
+    assert Job.get_queue_size() == 1
+    assert Job.celery_queue_info()["revoked"] == 1
+
+    Job.purge()
+    assert Job.celery_queue_info() == {"size": 0, "pending": 0, "canceled": 0, "revoked": 0}
