@@ -6,9 +6,10 @@ django-celery-boost is a small Django Abstract Model that provides some useful m
 Models that represents the "context" of a Celery task.
 
 
-!!! warning
+!!! note
 
-    Currently only Redis backed is supported
+    Redis and RabbitMQ (any non-Redis kombu transport) brokers are supported.
+    See [Brokers](install.md#brokers) for the features available on each.
 
 
 ## Features

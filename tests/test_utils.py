@@ -5,7 +5,7 @@ from demo.models import Job
 
 
 def test_model_checks(db):
-    assert Job.check() == []
+    assert [e for e in Job.check() if e.id != "django_celery_boost.W001"] == []
     with mock.patch("demo.models.Job.celery_task_name", "==="):
         errors = Job.check()
         assert errors

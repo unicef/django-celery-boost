@@ -4,6 +4,7 @@ from unittest import mock
 from unittest.mock import Mock, PropertyMock
 from uuid import uuid4
 
+import pytest
 from celery.result import AsyncResult
 from demo.factories import AsyncJobModelFactory, JobFactory
 from demo.models import Job
@@ -29,6 +30,7 @@ def test_model_initialize_new(db):
     assert job.celery_task_name == "demo.tasks.process_job"
 
 
+@pytest.mark.redis_only
 def test_model_queue(db):
     job1: Job = JobFactory()
     job2: Job = JobFactory()
@@ -64,6 +66,7 @@ def test_model_disallow_multiple_queue(db):
     assert job.async_result == ar
 
 
+@pytest.mark.redis_only
 def test_model_get_celery_queue_position(db):
     job1: Job = JobFactory()
     assert job1.queue_position == 0
@@ -76,6 +79,7 @@ def test_model_get_celery_queue_position(db):
     assert job2.queue_position == 2
 
 
+@pytest.mark.redis_only
 def test_model_queue_info(db):
     job1: Job = JobFactory()
     assert job1.queue_entry == {"id": "NotFound"}
@@ -206,8 +210,7 @@ def test_revoke_clears_tracking(db):
 
     job1.revoke()
 
-    with job1.celery_app.pool.acquire(block=True) as conn:
-        assert conn.default_channel.client.exists(key) == 0
+    assert job1.queue_backend.store.hash_get(key) is None
     assert job1.curr_async_result_id is None
 
 

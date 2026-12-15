@@ -18,14 +18,13 @@ from django.utils.functional import classproperty
 from django.utils.module_loading import import_string
 from django.utils.translation import gettext as _
 
+from django_celery_boost.backends import KombuBackend, QueueBackend, get_backend
 from django_celery_boost.signals import task_queued, task_revoked, task_terminated, task_canceled
 from django_celery_boost.task import TaskRunFromSignature
 
 if TYPE_CHECKING:
     import celery.app.control
     from celery.result import AsyncResult
-    from kombu.connection import Connection
-    from kombu.transport.redis import Channel
 
 logger = logging.getLogger(__name__)
 
@@ -143,6 +142,11 @@ class CeleryTaskModel(models.Model):
             cls._celery_app = app
         return cls._celery_app
 
+    @classproperty
+    def queue_backend(cls) -> QueueBackend:  # noqa
+        """Broker specific operations (Redis, RabbitMQ/AMQP, ...)."""
+        return get_backend(cls.celery_app)
+
     @property
     def celery_task_name(self):  # pragma: no cover
         return self.default_celery_task_name
@@ -177,17 +181,36 @@ class CeleryTaskModel(models.Model):
                         )
                     )
 
+        errors.extend(cls._check_tracking_store())
         return errors
 
     @classmethod
+    def _check_tracking_store(cls) -> list:
+        try:
+            backend = cls.queue_backend
+            if isinstance(backend, KombuBackend):
+                store_cache = getattr(backend.store, "alias", None)
+                engine = settings.CACHES[store_cache]["BACKEND"] if store_cache else ""
+                if engine.endswith(("LocMemCache", "DummyCache")):
+                    return [
+                        checks.Warning(
+                            "'%s': the broker is not Redis and cache '%s' is not shared between processes. "
+                            "Progress tracking and task revocation will not work." % (cls._meta, store_cache),
+                            hint="Set CELERY_BOOST_TRACKING_CACHE to a shared cache (Redis, Memcached, database).",
+                            id="django_celery_boost.W001",
+                        )
+                    ]
+        except Exception:  # noqa: BLE001  # pragma: no cover
+            logger.debug("Cannot check tracking store", exc_info=True)
+        return []
+
+    @classmethod
     def get_queue_entries(cls):
-        with cls.celery_app.pool.acquire(block=True) as conn:
-            return conn.default_channel.client.lrange(cls.celery_task_queue, 0, -1)
+        return cls.queue_backend.queue_entries(cls.celery_task_queue)
 
     @classmethod
     def get_queue_size(cls) -> "int":
-        with cls.celery_app.pool.acquire(block=True) as conn:
-            return int(conn.default_channel.client.llen(cls.celery_task_queue))
+        return cls.queue_backend.queue_size(cls.celery_task_queue)
 
     @property
     def queue_position(self) -> int:
@@ -199,8 +222,7 @@ class CeleryTaskModel(models.Model):
         """
         if self.is_terminated():
             return 0
-        with self.celery_app.pool.acquire(block=True) as conn:
-            tasks = conn.default_channel.client.lrange(self.celery_task_queue, 0, -1)
+        tasks = self.get_queue_entries()
         for i, task in enumerate(reversed(tasks), 1):
             j = json.loads(task)
             if j["headers"]["id"] == self.curr_async_result_id:
@@ -209,8 +231,7 @@ class CeleryTaskModel(models.Model):
 
     @classmethod
     def celery_queue_entries(cls) -> "Generator":
-        with cls.celery_app.pool.acquire(block=True) as conn:
-            yield from conn.default_channel.client.lrange(cls.celery_task_queue, 0, -1)
+        yield from cls.get_queue_entries()
 
     @classmethod
     def celery_queue_info(cls) -> "dict[str, int]":
@@ -220,21 +241,14 @@ class CeleryTaskModel(models.Model):
             Dictionary with size,pending, canceled, revoked tasks
 
         """
-        conn: Connection
-        channel: Channel
-        with cls.celery_app.pool.acquire(block=True) as conn:
-            channel = conn.default_channel
-            size = cls.get_queue_size()
-            revoked = list(channel.client.smembers(cls.celery_task_revoked_queue))
-            pending = size
-            canceled = 0
-
-            return {
-                "size": size,
-                "pending": pending,
-                "canceled": canceled,
-                "revoked": len(revoked),
-            }
+        backend = cls.queue_backend
+        size = backend.queue_size(cls.celery_task_queue)
+        return {
+            "size": size,
+            "pending": size,
+            "canceled": 0,
+            "revoked": backend.revoked_count(cls.celery_task_revoked_queue),
+        }
 
     @property
     def async_result(self) -> "AsyncResult|None":
@@ -308,9 +322,19 @@ class CeleryTaskModel(models.Model):
     def is_queued(self) -> bool:
         """Check if the job is queued."""
         try:
-            with self.celery_app.pool.acquire(block=True) as conn:
-                tasks = conn.default_channel.client.lrange(self.celery_task_queue, 0, -1)
-            for task in tasks:
+            backend = self.queue_backend
+            if not backend.supports_queue_listing:
+                # Messages cannot be listed: a pending task is queued when the
+                # queue is not empty and the task has not been discarded.
+                result = self.async_result
+                return bool(
+                    self.curr_async_result_id
+                    and result is not None
+                    and not backend.is_revoked(self.curr_async_result_id)
+                    and result.state == self.PENDING
+                    and backend.queue_size(self.celery_task_queue) > 0
+                )
+            for task in backend.queue_entries(self.celery_task_queue):
                 j = json.loads(task)
                 if j["headers"]["id"] == self.curr_async_result_id:
                     return True
@@ -410,22 +434,11 @@ class CeleryTaskModel(models.Model):
     def terminate(self, wait=False, timeout=None) -> str:
         """Revoke the task. Does not need Running workers."""
         if self.task_status in ["QUEUED", "PENDING"]:
-            with self.celery_app.pool.acquire(block=True) as conn:
-                conn.default_channel.client.sadd(
-                    self.celery_task_revoked_queue,
-                    self.curr_async_result_id,
-                    self.curr_async_result_id,
-                )
-                # removes the task from the queue
-                for task_json in self.celery_queue_entries():
-                    task = json.loads(task_json)
-                    try:
-                        if task.get("headers").get("id") == self.curr_async_result_id:  # pragma: no branch
-                            conn.default_channel.client.lrem(self.celery_task_queue, 1, task_json)
-                            break
-                    except AttributeError:  # pragma: no cover
-                        pass
-                conn.default_channel.client.delete(f"celery-task-meta-{self.curr_async_result_id}")
+            self.queue_backend.discard_queued(
+                self.celery_task_queue,
+                self.celery_task_revoked_queue,
+                str(self.curr_async_result_id),
+            )
             self.curr_async_result_id = None
             st = self.CANCELED
         elif self.async_result:
@@ -442,11 +455,11 @@ class CeleryTaskModel(models.Model):
         return st
 
     def _get_tracking_key(self) -> str:
-        """Return the Redis key for tracking data."""
+        """Return the key for tracking data."""
         return f"{CELERY_BOOST_TRACKING_KEY_PREFIX}:{self.curr_async_result_id}"
 
     def set_tracking_info(self, field: str, value: str) -> None:
-        """Set a field in the tracking Redis hash.
+        """Set a field in the tracking hash.
 
         Args:
             field: The field name to set
@@ -455,11 +468,7 @@ class CeleryTaskModel(models.Model):
         if not self.curr_async_result_id:
             return
 
-        with self.celery_app.pool.acquire(block=True) as conn:
-            client = conn.default_channel.client
-            key = self._get_tracking_key()
-            client.hset(key, field, value)
-            client.expire(key, CELERY_BOOST_TRACKING_TTL)
+        self.queue_backend.store.hash_set(self._get_tracking_key(), field, value, CELERY_BOOST_TRACKING_TTL)
 
     def set_total(self, value: str | int) -> None:
         """Set the total count for progress tracking."""
@@ -470,7 +479,7 @@ class CeleryTaskModel(models.Model):
         self.set_tracking_info("progress", str(value))
 
     def get_tracking_info(self, *fields: str) -> dict | None:
-        """Read tracking data from Redis hash.
+        """Read tracking data.
 
         Args:
             *fields: Optional field names to retrieve. If none provided, returns all fields.
@@ -481,28 +490,7 @@ class CeleryTaskModel(models.Model):
         if not self.curr_async_result_id:
             return None
 
-        with self.celery_app.pool.acquire(block=True) as conn:
-            client = conn.default_channel.client
-            key = self._get_tracking_key()
-
-            if fields:
-                # Get specific fields using HMGET
-                values = client.hmget(key, *fields)
-                if not any(values):
-                    return None
-                data = dict(zip(fields, values))
-            else:
-                # Get all fields using HGETALL
-                data = client.hgetall(key)
-                if not data:
-                    return None
-
-            # Decode bytes to strings if needed (Redis returns bytes)
-            return {
-                (k.decode() if isinstance(k, bytes) else k): (v.decode() if isinstance(v, bytes) else v)
-                for k, v in data.items()
-                if v is not None
-            }
+        return self.queue_backend.store.hash_get(self._get_tracking_key(), fields)
 
     @property
     def tracking_info(self) -> dict | None:
@@ -520,19 +508,16 @@ class CeleryTaskModel(models.Model):
         return "Unknown"
 
     def clear_tracking_info(self) -> None:
-        """Remove tracking data from Redis."""
+        """Remove tracking data."""
         if not self.curr_async_result_id:
             return
 
-        with self.celery_app.pool.acquire(block=True) as conn:
-            client = conn.default_channel.client
-            key = self._get_tracking_key()
-            client.delete(key)
+        self.queue_backend.store.delete(self._get_tracking_key())
 
     def request_cancellation(self) -> bool:
         """Request cooperative cancellation of a running task.
 
-        Sets a flag in Redis that the task can check via `is_termination_requested`.
+        Sets a flag in the tracking store that the task can check via `is_termination_requested`.
         The task must cooperatively check this flag and stop execution.
 
         Returns:
@@ -580,9 +565,9 @@ class CeleryTaskModel(models.Model):
     @classmethod
     def purge(cls: "type[CeleryTaskModel]") -> None:
         cls.celery_app.control.purge()
-        with cls.celery_app.pool.acquire(block=True) as conn:
-            conn.default_channel.client.delete(cls.celery_task_queue)
-            conn.default_channel.client.delete(cls.celery_task_revoked_queue)
+        backend = cls.queue_backend
+        backend.purge(cls.celery_task_queue)
+        backend.revoked_clear(cls.celery_task_revoked_queue)
 
     @classmethod
     def get_current(cls) -> "CeleryTaskModel | None":

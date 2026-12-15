@@ -15,8 +15,8 @@ interchangeable:
 | Action | What it does | Stops a running task? |
 | --- | --- | --- |
 | `revoke()` | Broadcasts a soft Celery revoke and detaches the AsyncResult (`curr_async_result_id` cleared) so the record can be queued again. | No |
-| `terminate()` | Removes a queued task from Redis, or sends a `SIGKILL`-terminate revoke to a running task, then detaches. | Yes |
-| `request_cancellation()` | Sets a Redis flag the task must poll via `is_termination_requested`; the task then calls `cancel()` itself. | Cooperative |
+| `terminate()` | Removes a queued task from the queue (on RabbitMQ it is flagged and discarded by the worker), or sends a `SIGKILL`-terminate revoke to a running task, then detaches. | Yes |
+| `request_cancellation()` | Sets a flag (Redis, or the shared cache on RabbitMQ) the task must poll via `is_termination_requested`; the task then calls `cancel()` itself. | Cooperative |
 | `cancel()` | Called *inside* the task to acknowledge a cancellation request (`local_status = CANCELED`). | N/A |
 
 See [Concurrency and locks](concurrency.md#recovering-a-stuck-task) for the

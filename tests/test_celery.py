@@ -37,7 +37,7 @@ def wait_for_status(job: Job, status: str, timeout: float = 15.0, interval: floa
 def celery_config():
     return {
         "broker_url": os.environ["CELERY_BROKER_URL"],
-        "result_backend": os.environ["CELERY_BROKER_URL"],
+        "result_backend": os.environ.get("CELERY_RESULT_BACKEND", os.environ["CELERY_BROKER_URL"]),
     }
 
 
@@ -117,6 +117,7 @@ def test_celery_queue_status_no_app(transactional_db, reset_queue):
     }
 
 
+@pytest.mark.redis_only
 def test_celery_queue_status_no_workers(transactional_db, celery_app, reset_queue):
     assert Job.get_queue_size() == 0
     job1: Job = JobFactory()
@@ -218,3 +219,62 @@ def test_async_raise(mock, transactional_db, celery_app, celery_worker, reset_qu
     with pytest.raises(Exception):  # noqa
         async_job.execute()
     assert async_job.sentry_id == 1
+
+
+@pytest.mark.amqp_only
+def test_amqp_queue_without_workers(transactional_db, celery_app, reset_queue):
+    from django_celery_boost.backends import KombuBackend
+
+    assert isinstance(Job.queue_backend, KombuBackend)
+    job1: Job = JobFactory()
+    job2: Job = JobFactory()
+    job1.queue()
+    job2.queue()
+
+    wait_for(lambda: Job.get_queue_size() == 2)
+    assert job1.task_status == Job.QUEUED
+    assert job1.is_queued()
+    # messages cannot be listed on AMQP
+    assert Job.get_queue_entries() == []
+    assert job1.queue_position == 0
+    assert job1.queue_entry == {"id": "NotFound"}
+    assert Job.celery_queue_info() == {"size": 2, "pending": 2, "canceled": 0, "revoked": 0}
+
+    job1.set_total(10)
+    job1.set_progress(4)
+    assert job1.progress == "4/10"
+    assert job1.request_cancellation()
+    assert job1.is_termination_requested
+
+    Job.purge()
+    assert Job.get_queue_size() == 0
+
+
+@pytest.mark.amqp_only
+def test_amqp_terminate_queued_task_is_skipped_by_worker(transactional_db, celery_app, reset_queue):
+    from celery.contrib.testing.worker import start_worker
+
+    terminated: Job = JobFactory(name="terminated", op="upper")
+    kept: Job = JobFactory(name="kept", op="upper")
+    terminated.queue()
+    kept.queue()
+    wait_for(lambda: Job.get_queue_size() == 2)
+
+    assert terminated.terminate() == Job.CANCELED
+    assert terminated.curr_async_result_id is None
+    # the message cannot be removed from the queue: it is flagged instead
+    assert Job.get_queue_size() == 2
+    assert Job.celery_queue_info()["revoked"] == 1
+
+    with start_worker(
+        celery_app,
+        pool="solo",
+        queues=[Job.celery_task_queue],
+        perform_ping_check=False,
+        shutdown_timeout=60,
+    ):
+        assert kept.async_result.get(timeout=15) == "KEPT"
+        wait_for(lambda: Job.get_queue_size() == 0)
+
+    terminated.refresh_from_db()
+    assert terminated.name == "terminated"

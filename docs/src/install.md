@@ -6,9 +6,9 @@ django-celery-boost is a small Django Abstract Model that provides some useful m
 Models that represents the "context" of a Celery task.
 
 
-!!! warning
+!!! note
 
-    Currently only Redis backed is supported
+    Redis and RabbitMQ brokers are supported. See [Brokers](#brokers).
 
 
 ## Install
@@ -34,6 +34,53 @@ In your `settings.py`:
     CELERY_TASK_REVOKED_QUEUE = "my_revoked_queue"
 
     CELERY_BOOST_FLOWER = "/flower"  # optional, this is the default
+
+## Brokers
+
+The broker is detected from `CELERY_BROKER_URL`. A Redis broker is used as-is.
+Any other transport (RabbitMQ `amqp://...`, including quorum queues) is handled
+by a generic backend:
+
+    CELERY_BROKER_URL = "amqp://user:password@rabbitmq:5672//"
+    CELERY_RESULT_BACKEND = "redis://redis:6379/0"   # or any other result backend
+    CELERY_TASK_IGNORE_RESULT = False
+
+    # Shared cache (Redis, Memcached, database...) used for progress tracking and
+    # task revocation. Defaults to the "default" cache.
+    CELERY_BOOST_TRACKING_CACHE = "default"
+
+A result backend is still required to read task status.
+
+| Feature | Redis | RabbitMQ / other |
+| --- | --- | --- |
+| `queue()`, `revoke()`, running-task `terminate()`, status | Yes | Yes |
+| `get_queue_size()`, `celery_queue_info()`, `purge()` | Yes | Yes |
+| Progress tracking (`set_progress`, `progress`) | Yes (broker) | Yes (cache) |
+| Cooperative cancellation (`request_cancellation`) | Yes (broker) | Yes (cache) |
+| `terminate()` of a task still waiting in the queue | Message removed from the queue | Task flagged, discarded by the worker when it picks it up |
+| Queue position, queue entries, admin "Inspect" queue details | Yes | No (position is always `0`, entries are empty) |
+| `QUEUED` vs `MISSING` status | Exact | Approximate: a pending task is `QUEUED` while the queue is not empty |
+
+!!! warning
+
+    On RabbitMQ the tracking data and the revoked-task markers live in a Django
+    cache, so it **must be shared** between web and worker processes (not
+    `LocMemCache` or `DummyCache`). A system check (`django_celery_boost.W001`)
+    warns when it is not. Revoked markers expire after
+    `CELERY_BOOST_REVOKED_TTL` seconds (default 7 days); tracking data expires
+    after `CELERY_BOOST_TRACKING_TTL`.
+
+Worker hook: `django_celery_boost` must be in `INSTALLED_APPS` in the worker too
+(it is when workers load your Django settings), because it connects the
+`task_received` signal that discards terminated tasks.
+
+Settings:
+
+| Setting | Purpose |
+| --- | --- |
+| `CELERY_BOOST_TRACKING_CACHE` | Cache alias used for tracking data. Defaults to the broker on Redis and to `"default"` otherwise. |
+| `CELERY_BOOST_REVOKED_TTL` | Seconds a terminated-task marker is kept (cache store only). |
+| `CELERY_BOOST_BACKEND` | Dotted path of a `QueueBackend` subclass, to override detection or support another broker. |
 
 ## Flower links
 

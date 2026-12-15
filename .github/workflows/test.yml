@@ -47,6 +47,15 @@ jobs:
         image: redis
         ports:
           - 16379:6379
+      rabbitmq:
+        image: rabbitmq:4
+        ports:
+          - 15672:5672
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
       postgres:
         image: postgres
         ports:
@@ -110,6 +119,12 @@ jobs:
 
       - name: Run test suite ${{ matrix.cfg }}
         run: tox -e ${{ matrix.cfg }}
+
+      - name: Run test suite ${{ matrix.cfg }} (RabbitMQ broker)
+        env:
+          CELERY_BROKER_URL: amqp://guest:guest@localhost:15672//
+          CELERY_RESULT_BACKEND: redis://localhost:16379/0
+        run: tox -e ${{ matrix.cfg }} -- tests --cov-fail-under=0
 
       - name: Upload pytest test results
         uses: actions/upload-artifact@v7
