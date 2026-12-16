@@ -39,6 +39,9 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_REVOKED_TTL = 86400 * 7
 REDIS_DRIVER_TYPES = frozenset({"redis", "sentinel"})
+#: transports that are tested. Others use the generic backend on a best effort basis.
+SUPPORTED_DRIVER_TYPES = REDIS_DRIVER_TYPES | {"amqp"}
+UNVERIFIED_OK_DRIVER_TYPES = frozenset({"memory"})  # in-process transport used by the test suite
 
 
 class KeyValueStore(ABC):
@@ -138,6 +141,14 @@ class CacheStore(KeyValueStore):
         names = self.cache.get(index_key) or []
         if name not in names:
             self.cache.set(index_key, [*names, name], ttl)
+            return
+        # keep the index alive as long as its members: it must not expire first
+        try:
+            touched = self.cache.touch(index_key, ttl)
+        except NotImplementedError:  # pragma: no cover
+            touched = False
+        if not touched:
+            self.cache.set(index_key, names, ttl)
 
     def hash_set(self, key: str, field: str, value: str, ttl: int) -> None:
         self.cache.set(f"{key}:f:{field}", value, ttl)
@@ -281,19 +292,27 @@ class KombuBackend(QueueBackend):
                 except Exception:  # noqa: BLE001  # pragma: no cover
                     logger.debug("Error closing channel", exc_info=True)
 
+    @staticmethod
+    def _is_not_found(exc: Exception) -> bool:
+        """404 NOT_FOUND is the only channel error meaning "no such queue"."""
+        return str(getattr(exc, "reply_code", "")) == "404"
+
     def queue_size(self, queue: str) -> int:
         with self._channel() as (conn, channel):
             try:
                 return int(channel.queue_declare(queue=queue, passive=True).message_count)
-            except conn.channel_errors:
+            except conn.channel_errors as exc:
+                if not self._is_not_found(exc):
+                    raise  # e.g. 403 ACCESS_REFUSED, 405 RESOURCE_LOCKED: not an empty queue
                 return 0  # queue not declared yet
 
     def purge(self, queue: str) -> None:
         with self._channel() as (conn, channel):
             try:
                 channel.queue_purge(queue)
-            except conn.channel_errors:
-                pass
+            except conn.channel_errors as exc:
+                if not self._is_not_found(exc):
+                    raise  # the messages are still there
 
     @staticmethod
     def _revoked_marker(task_id: str) -> str:
@@ -306,8 +325,9 @@ class KombuBackend(QueueBackend):
         self.store.hash_set(self._revoked_marker(task_id), "revoked", "1", ttl)
         self.store.set_add(revoked_key, task_id, ttl)
         try:
-            # workers that already prefetched the message drop it right away
-            self.app.control.revoke(task_id)
+            # Workers that already hold the message drop it. ``terminate`` also stops a task
+            # that already started but is still reported PENDING (``task_track_started`` off).
+            self.app.control.revoke(task_id, terminate=True, signal="SIGKILL")
         except Exception:  # noqa: BLE001
             logger.exception("Cannot broadcast revoke for %s", task_id)
         try:
@@ -343,6 +363,13 @@ def get_backend(app: Any) -> QueueBackend:
             cls = RedisBackend
         else:
             cls = KombuBackend
+            driver = _driver_type(app)
+            if driver not in SUPPORTED_DRIVER_TYPES | UNVERIFIED_OK_DRIVER_TYPES:
+                logger.warning(
+                    "django-celery-boost: the '%s' broker transport is not verified (supported: Redis and "
+                    "RabbitMQ). The generic backend is used on a best effort basis.",
+                    driver,
+                )
         backend = cls(app)
         app._boost_backend = backend
     return backend

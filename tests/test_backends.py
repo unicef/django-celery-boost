@@ -1,5 +1,6 @@
 """Tests for the broker abstraction (Redis / RabbitMQ and other transports)."""
 
+import json
 from unittest import mock
 from uuid import uuid4
 
@@ -11,6 +12,8 @@ from django.core.cache import caches
 
 from django_celery_boost import backends
 from django_celery_boost.backends import CacheStore, KombuBackend, RedisBackend, get_backend
+from django_celery_boost import worker
+from django_celery_boost.models import CeleryTaskModel
 from django_celery_boost.worker import discard_terminated
 
 
@@ -174,10 +177,14 @@ def test_kombu_discard_queued_survives_broker_errors(kombu_backend):
 # -- worker hook ------------------------------------------------------------
 
 
+BOOST_TASK = "demo.tasks.process_job"
+
+
 def test_worker_discards_terminated_task(kombu_backend):
     task_id = str(uuid4())
     sender = mock.Mock(app=kombu_backend.app)
     request = mock.Mock(id=task_id)
+    request.name = BOOST_TASK
 
     with mock.patch("django_celery_boost.worker.get_backend", return_value=kombu_backend):
         discard_terminated(sender=sender, request=request)
@@ -189,9 +196,66 @@ def test_worker_discards_terminated_task(kombu_backend):
     worker_state.revoked.discard(task_id)
 
 
+def test_worker_only_checks_boost_tasks(kombu_backend):
+    request = mock.Mock(id=str(uuid4()))
+    request.name = "some.other.task"
+    with (
+        mock.patch("django_celery_boost.worker.get_backend", return_value=kombu_backend),
+        mock.patch.object(kombu_backend, "is_revoked", side_effect=AssertionError) as is_revoked,
+    ):
+        discard_terminated(sender=mock.Mock(), request=request)
+    is_revoked.assert_not_called()
+    assert request.id not in worker_state.revoked
+    assert BOOST_TASK in worker.boost_task_names()
+    assert "demo.tasks.value" in worker.boost_task_names()
+
+
+def test_worker_retries_when_store_is_unavailable(kombu_backend, settings):
+    task_id = str(uuid4())
+    request = mock.Mock(id=task_id)
+    request.name = BOOST_TASK
+    kombu_backend.discard_queued("boost_memory", "revoked", task_id)
+    real = kombu_backend.is_revoked
+    calls = []
+
+    def flaky(tid):
+        calls.append(tid)
+        if len(calls) < 3:
+            raise OSError("cache down")
+        return real(tid)
+
+    with (
+        mock.patch("django_celery_boost.worker.get_backend", return_value=kombu_backend),
+        mock.patch.object(kombu_backend, "is_revoked", side_effect=flaky),
+        mock.patch("django_celery_boost.worker.time.sleep") as sleep,
+    ):
+        discard_terminated(sender=mock.Mock(), request=request)
+    assert len(calls) == 3
+    assert sleep.call_count == 2
+    assert task_id in worker_state.revoked
+    worker_state.revoked.discard(task_id)
+
+
+def test_worker_fails_closed_when_store_stays_unavailable(kombu_backend, settings, caplog):
+    """A terminated task must not run because the revocation store is down."""
+    settings.CELERY_BOOST_REVOKED_CHECK_TIMEOUT = 0.05
+    request = mock.Mock(id=str(uuid4()))
+    request.name = BOOST_TASK
+    with (
+        mock.patch("django_celery_boost.worker.get_backend", return_value=kombu_backend),
+        mock.patch.object(kombu_backend, "is_revoked", side_effect=OSError("cache down")),
+        caplog.at_level("ERROR"),
+    ):
+        discard_terminated(sender=mock.Mock(), request=request)
+    assert request.id in worker_state.revoked
+    assert "termination status is unknown" in caplog.text
+    worker_state.revoked.discard(request.id)
+
+
 def test_worker_ignores_redis_backend():
     backend = mock.Mock(supports_queue_removal=True)
     request = mock.Mock(id=str(uuid4()))
+    request.name = BOOST_TASK
     with mock.patch("django_celery_boost.worker.get_backend", return_value=backend):
         discard_terminated(sender=mock.Mock(), request=request)
     backend.is_revoked.assert_not_called()
@@ -207,14 +271,43 @@ def test_worker_hook_never_raises():
 
 
 def test_model_warns_when_tracking_cache_is_local(memory_app, settings):
+    memory_app.conf.task_track_started = True
     settings.CACHES = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}}
     with mock.patch.object(Job, "_celery_app", memory_app):
         warnings = Job._check_tracking_store()
         assert [w.id for w in warnings] == ["django_celery_boost.W001"]
 
         settings.CELERY_BOOST_TRACKING_CACHE = "shared"
-        settings.CACHES["shared"] = {"BACKEND": "django.core.cache.backends.db.DatabaseCache", "LOCATION": "x"}
+        settings.CACHES["shared"] = {
+            "BACKEND": "django.core.cache.backends.db.DatabaseCache",
+            "LOCATION": "x",
+            "OPTIONS": {"MAX_ENTRIES": 10000},
+        }
         memory_app._boost_backend = None
+        assert Job._check_tracking_store() == []
+
+
+def test_model_warns_about_cache_eviction(memory_app, settings):
+    memory_app.conf.task_track_started = True
+    settings.CELERY_BOOST_TRACKING_CACHE = "shared"
+    settings.CACHES = {
+        "default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"},
+        "shared": {"BACKEND": "django.core.cache.backends.db.DatabaseCache", "LOCATION": "x"},
+    }
+    with mock.patch.object(Job, "_celery_app", memory_app):
+        assert [w.id for w in Job._check_tracking_store()] == ["django_celery_boost.W003"]
+
+
+def test_model_warns_when_started_state_is_not_tracked(memory_app, settings):
+    settings.CELERY_BOOST_TRACKING_CACHE = "shared"
+    settings.CACHES = {
+        "default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"},
+        "shared": {"BACKEND": "django.core.cache.backends.redis.RedisCache", "LOCATION": "redis://x"},
+    }
+    memory_app.conf.task_track_started = False
+    with mock.patch.object(Job, "_celery_app", memory_app):
+        assert [w.id for w in Job._check_tracking_store()] == ["django_celery_boost.W002"]
+        memory_app.conf.task_track_started = True
         assert Job._check_tracking_store() == []
 
 
@@ -287,7 +380,11 @@ def test_redis_backend_discard_queued_unknown_task(db):
 
 
 class ChannelGone(Exception):
-    pass
+    reply_code = 404
+
+
+class AccessRefused(Exception):
+    reply_code = 403
 
 
 @pytest.fixture
@@ -296,7 +393,7 @@ def missing_queue(kombu_backend):
     channel = mock.Mock()
     channel.queue_declare.side_effect = ChannelGone
     channel.queue_purge.side_effect = ChannelGone
-    conn = mock.Mock(channel_errors=(ChannelGone,))
+    conn = mock.Mock(channel_errors=(ChannelGone, AccessRefused))
     conn.channel.return_value = channel
     pool = mock.MagicMock()
     pool.acquire.return_value.__enter__.return_value = conn
@@ -308,6 +405,16 @@ def test_kombu_missing_queue(kombu_backend, missing_queue):
     assert kombu_backend.queue_size("nope") == 0
     kombu_backend.purge("nope")
     assert missing_queue.close.called
+
+
+def test_kombu_only_404_means_missing_queue(kombu_backend, missing_queue):
+    """403/405... are real failures: they must not look like an empty queue."""
+    missing_queue.queue_declare.side_effect = AccessRefused
+    missing_queue.queue_purge.side_effect = AccessRefused
+    with pytest.raises(AccessRefused):
+        kombu_backend.queue_size("q")
+    with pytest.raises(AccessRefused):
+        kombu_backend.purge("q")
 
 
 def test_kombu_channel_close_error_is_ignored(kombu_backend, missing_queue):
@@ -348,15 +455,16 @@ def generic_job(db, memory_app):
 
 
 @pytest.mark.parametrize(
-    ("state", "revoked", "size", "expected"),
+    ("state", "revoked", "size", "queued", "status"),
     [
-        ("PENDING", False, 1, True),
-        ("PENDING", False, 0, False),
-        ("PENDING", True, 1, False),
-        ("STARTED", False, 1, False),
+        # a PENDING task may be queued or running: never claim more than we know
+        ("PENDING", False, 1, True, "PENDING"),
+        ("PENDING", False, 0, True, "PENDING"),
+        ("PENDING", True, 1, False, "MISSING"),
+        ("STARTED", False, 1, False, "STARTED"),
     ],
 )
-def test_generic_is_queued(generic_job, memory_app, state, revoked, size, expected):
+def test_generic_is_queued(generic_job, memory_app, state, revoked, size, queued, status):
     if revoked:
         Job.queue_backend.discard_queued(
             Job.celery_task_queue, Job.celery_task_revoked_queue, generic_job.curr_async_result_id
@@ -364,9 +472,18 @@ def test_generic_is_queued(generic_job, memory_app, state, revoked, size, expect
     for _ in range(size):
         put_message(memory_app, Job.celery_task_queue)
     with mock.patch("celery.result.AsyncResult.state", new_callable=mock.PropertyMock, return_value=state):
-        assert generic_job.is_queued() is expected
-        if state == "PENDING" and not revoked:
-            assert generic_job.task_status == (Job.QUEUED if size else Job.MISSING)
+        assert generic_job.is_queued() is queued
+        assert generic_job.task_status == status
+
+
+def test_generic_status_when_revocation_store_fails(generic_job):
+    """The status cannot be told: it must not become MISSING (the task may well be running)."""
+    with (
+        mock.patch("celery.result.AsyncResult.state", new_callable=mock.PropertyMock, return_value="PENDING"),
+        mock.patch.object(type(Job.queue_backend), "is_revoked", side_effect=OSError("cache down")),
+    ):
+        assert generic_job.task_status == Job.PENDING
+        assert generic_job.is_queued() is True
 
 
 def test_generic_is_queued_without_task(generic_job):
@@ -388,3 +505,100 @@ def test_generic_terminate_queued_task(generic_job, memory_app):
 
     Job.purge()
     assert Job.celery_queue_info() == {"size": 0, "pending": 0, "canceled": 0, "revoked": 0}
+
+
+def test_generic_terminate_keeps_task_id_when_store_fails(generic_job):
+    """A failed terminate leaves the job as it was, so it can be retried."""
+    task_id = generic_job.curr_async_result_id
+    with (
+        mock.patch("celery.result.AsyncResult.state", new_callable=mock.PropertyMock, return_value="PENDING"),
+        mock.patch.object(type(Job.queue_backend), "discard_queued", side_effect=OSError("cache down")),
+        pytest.raises(OSError, match="cache down"),
+    ):
+        generic_job.terminate()
+    generic_job.refresh_from_db()
+    assert generic_job.curr_async_result_id == task_id
+
+
+def test_generic_terminate_revokes_with_terminate(generic_job):
+    with (
+        mock.patch("celery.result.AsyncResult.state", new_callable=mock.PropertyMock, return_value="PENDING"),
+        mock.patch.object(Job.celery_app.control, "revoke") as revoke,
+    ):
+        generic_job.terminate()
+    revoke.assert_called_once()
+    assert revoke.call_args.kwargs == {"terminate": True, "signal": "SIGKILL"}
+
+
+# -- misc ---------------------------------------------------------------------------------
+
+
+def test_unsupported_transport_warns(caplog):
+    app = Celery("x", broker="sqs://", set_as_current=False)
+    with caplog.at_level("WARNING"):
+        assert isinstance(get_backend(app), KombuBackend)
+    assert "not verified" in caplog.text
+
+
+def test_supported_transports_do_not_warn(caplog, memory_app):
+    app = Celery("x", broker="amqp://guest:guest@localhost//", set_as_current=False)
+    with caplog.at_level("WARNING"):
+        get_backend(app)
+        get_backend(memory_app)
+    assert "not verified" not in caplog.text
+
+
+def test_cache_store_index_is_refreshed(store):
+    store.set_add("k", "a", 100)
+    with mock.patch.object(store.cache, "touch", wraps=store.cache.touch) as touch:
+        store.set_add("k", "a", 100)
+        touch.assert_called_once_with("k:members", 100)
+
+
+def test_cache_store_index_refresh_falls_back_to_set(store):
+    store.set_add("k", "a", 100)
+    with (
+        mock.patch.object(store.cache, "touch", return_value=False),
+        mock.patch.object(store.cache, "set", wraps=store.cache.set) as set_,
+    ):
+        store.set_add("k", "a", 100)
+    assert set_.called
+    assert store.set_count("k") == 1
+
+
+def test_boost_task_names_fall_back_to_default_name():
+    class Abstract(CeleryTaskModel):
+        default_celery_task_name = "x.default_named"
+
+        class Meta:
+            abstract = True
+
+    class Concrete(Abstract):
+        class Meta:
+            app_label = "demo"
+            abstract = True
+
+    class Unnamed(CeleryTaskModel):
+        class Meta:
+            abstract = True
+
+    with (
+        mock.patch.object(worker, "_boost_task_names", None),
+        mock.patch("django_celery_boost.worker.apps.get_models", return_value=[Job, Concrete, Unnamed, mock.Mock]),
+    ):
+        names = worker.boost_task_names()
+    assert names == {BOOST_TASK, "x.default_named"}
+
+
+@pytest.mark.redis_only
+def test_is_queued_skips_other_tasks(db):
+    from demo.factories import JobFactory
+
+    job = JobFactory()
+    job.curr_async_result_id = "mine"
+    other = json.dumps({"headers": {"id": "other"}})
+    mine = json.dumps({"headers": {"id": "mine"}})
+    with mock.patch.object(type(Job.queue_backend), "queue_entries", return_value=[other, mine]):
+        assert job.is_queued() is True
+    with mock.patch.object(type(Job.queue_backend), "queue_entries", return_value=[other]):
+        assert job.is_queued() is False

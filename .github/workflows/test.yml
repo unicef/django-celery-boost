@@ -70,7 +70,7 @@ jobs:
     strategy:
       max-parallel: 1
       matrix:
-        cfg: [ "d52-py313", "d60-py313", "d61-py314", ]
+        cfg: [ "d52-py313", "d52-py313-c54", "d60-py313", "d61-py314", ]
 
       fail-fast: true
     needs: [ changes ]
@@ -123,6 +123,8 @@ jobs:
         env:
           CELERY_BROKER_URL: amqp://guest:guest@localhost:15672//
           CELERY_RESULT_BACKEND: redis://localhost:16379/0
+          # tracking data and revocation markers must be shared with the workers
+          CACHE_LOCATION: redis://localhost:16379/1
         run: |
           tox -e ${{ matrix.cfg }} -- tests --cov-fail-under=0
           mv coverage.xml coverage-rabbitmq.xml

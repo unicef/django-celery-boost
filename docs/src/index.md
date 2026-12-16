@@ -8,7 +8,7 @@ Models that represents the "context" of a Celery task.
 
 !!! note
 
-    Redis and RabbitMQ (any non-Redis kombu transport) brokers are supported.
+    Redis and RabbitMQ brokers are supported.
     See [Brokers](install.md#brokers) for the features available on each.
 
 

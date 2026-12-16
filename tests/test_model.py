@@ -96,6 +96,7 @@ def test_model_queue_info(db):
     assert job3.queue_entry == {"id": "NotFound"}
 
 
+@pytest.mark.redis_only
 def test_model_queue_info_redis_reset(db):
     job1: Job = JobFactory()
     assert job1.queue_entry == {"id": "NotFound"}

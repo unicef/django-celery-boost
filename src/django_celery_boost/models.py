@@ -18,7 +18,7 @@ from django.utils.functional import classproperty
 from django.utils.module_loading import import_string
 from django.utils.translation import gettext as _
 
-from django_celery_boost.backends import KombuBackend, QueueBackend, get_backend
+from django_celery_boost.backends import CacheStore, QueueBackend, get_backend
 from django_celery_boost.signals import task_queued, task_revoked, task_terminated, task_canceled
 from django_celery_boost.task import TaskRunFromSignature
 
@@ -186,23 +186,48 @@ class CeleryTaskModel(models.Model):
 
     @classmethod
     def _check_tracking_store(cls) -> list:
+        """System checks about how the broker and the tracking store are configured."""
+        errors: list = []
         try:
             backend = cls.queue_backend
-            if isinstance(backend, KombuBackend):
-                store_cache = getattr(backend.store, "alias", None)
-                engine = settings.CACHES[store_cache]["BACKEND"] if store_cache else ""
+            if isinstance(backend.store, CacheStore):
+                alias = backend.store.alias
+                config = settings.CACHES[alias]
+                engine = config["BACKEND"]
                 if engine.endswith(("LocMemCache", "DummyCache")):
-                    return [
+                    errors.append(
                         checks.Warning(
-                            "'%s': the broker is not Redis and cache '%s' is not shared between processes. "
-                            "Progress tracking and task revocation will not work." % (cls._meta, store_cache),
+                            "'%s': cache '%s' is not shared between processes. "
+                            "Progress tracking and task revocation will not work." % (cls._meta, alias),
                             hint="Set CELERY_BOOST_TRACKING_CACHE to a shared cache (Redis, Memcached, database).",
                             id="django_celery_boost.W001",
                         )
-                    ]
+                    )
+                elif engine.endswith(("DatabaseCache", "FileBasedCache")) and not config.get("OPTIONS", {}).get(
+                    "MAX_ENTRIES"
+                ):
+                    errors.append(
+                        checks.Warning(
+                            "'%s': cache '%s' evicts entries once it holds %s of them (Django default "
+                            "MAX_ENTRIES). Evicted revocation markers let a terminated task run."
+                            % (cls._meta, alias, 300),
+                            hint="Set OPTIONS['MAX_ENTRIES'] according to the expected number of queued tasks.",
+                            id="django_celery_boost.W003",
+                        )
+                    )
+            if not backend.supports_queue_listing and not cls.celery_app.conf.task_track_started:
+                errors.append(
+                    checks.Warning(
+                        "'%s': 'task_track_started' is disabled. On this broker a running task cannot be told "
+                        "from a queued one: it is reported PENDING and cooperative cancellation is "
+                        "unavailable." % cls._meta,
+                        hint="Set CELERY_TASK_TRACK_STARTED = True.",
+                        id="django_celery_boost.W002",
+                    )
+                )
         except Exception:  # noqa: BLE001  # pragma: no cover
             logger.debug("Cannot check tracking store", exc_info=True)
-        return []
+        return errors
 
     @classmethod
     def get_queue_entries(cls):
@@ -319,28 +344,43 @@ class CeleryTaskModel(models.Model):
         """Return the task assigned to this model."""
         return import_string(cls.celery_task_name)
 
-    def is_queued(self) -> bool:
-        """Check if the job is queued."""
+    def _queued_state(self, state: str | None = None) -> bool | None:
+        """Tell whether the task is waiting in the queue.
+
+        Returns:
+            True: it is. False: it is not. None: it cannot be told, because the broker cannot
+            list its messages (RabbitMQ), or the broker/revocation store failed. The caller must not
+            conclude the task is gone: it may still be queued or running.
+
+        Args:
+            state: the Celery state when the caller has it already.
+
+        """
+        if not self.curr_async_result_id:
+            return False
         try:
             backend = self.queue_backend
-            if not backend.supports_queue_listing:
-                # Messages cannot be listed: a pending task is queued when the
-                # queue is not empty and the task has not been discarded.
-                result = self.async_result
-                return bool(
-                    self.curr_async_result_id
-                    and result is not None
-                    and not backend.is_revoked(self.curr_async_result_id)
-                    and result.state == self.PENDING
-                    and backend.queue_size(self.celery_task_queue) > 0
-                )
-            for task in backend.queue_entries(self.celery_task_queue):
-                j = json.loads(task)
-                if j["headers"]["id"] == self.curr_async_result_id:
-                    return True
+            if backend.supports_queue_listing:
+                for task in backend.queue_entries(self.celery_task_queue):
+                    j = json.loads(task)
+                    if j["headers"]["id"] == self.curr_async_result_id:
+                        return True
+                return False
+            if backend.is_revoked(self.curr_async_result_id):
+                return False
+            state = state or (self.async_result.state if self.async_result else None)
+            return None if state == self.PENDING else False
         except Exception as e:
             logger.exception(e)
-        return False
+            return None
+
+    def is_queued(self) -> bool:
+        """Check if the job is queued.
+
+        On a broker that cannot list its messages (RabbitMQ) this is also True when the task is
+        PENDING and nothing proves it left the queue: it may be queued or running.
+        """
+        return self._queued_state() is not False
 
     def is_terminated(self) -> bool:
         """Check if the job is queued."""
@@ -364,9 +404,12 @@ class CeleryTaskModel(models.Model):
             if self.curr_async_result_id:
                 result = self.async_result.state
                 if result == self.PENDING:
-                    if self.is_queued():
+                    # None: cannot be told. Stay PENDING rather than claim the task is gone
+                    # (duplicate submission) or still queued.
+                    queued = self._queued_state(result)
+                    if queued is True:
                         result = self.QUEUED
-                    else:
+                    elif queued is False:
                         result = self.MISSING
             else:
                 result = self.NOT_SCHEDULED

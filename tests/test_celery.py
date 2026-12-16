@@ -235,7 +235,8 @@ def test_amqp_queue_without_workers(transactional_db, celery_app, reset_queue):
     job2.queue()
 
     wait_for(lambda: Job.get_queue_size() == 2)
-    assert job1.task_status == Job.QUEUED
+    # a PENDING task may be queued or already running: RabbitMQ cannot tell, so it is not guessed
+    assert job1.task_status == Job.PENDING
     assert job1.is_queued()
     # messages cannot be listed on AMQP
     assert Job.get_queue_entries() == []
@@ -280,6 +281,36 @@ def test_amqp_terminate_queued_task_is_skipped_by_worker(transactional_db, celer
 
     terminated.refresh_from_db()
     assert terminated.name == "terminated"
+
+
+@pytest.mark.amqp_only
+def test_amqp_worker_discards_task_when_revocation_store_is_down(transactional_db, celery_app, reset_queue, settings):
+    """A terminated task never runs, even if the worker cannot read the revocation markers."""
+    from celery.contrib.testing.worker import start_worker
+
+    from django_celery_boost.backends import KombuBackend
+
+    settings.CELERY_BOOST_REVOKED_CHECK_TIMEOUT = 0.1
+    terminated: Job = JobFactory(name="terminated", op="upper")
+    kept: Job = JobFactory(name="kept", op="upper")
+    terminated.queue()
+    wait_for(lambda: Job.get_queue_size() == 1)
+    terminated_id = terminated.curr_async_result_id
+    terminated.terminate()
+
+    real = KombuBackend.is_revoked
+
+    def flaky(self, task_id):
+        if task_id == terminated_id:
+            raise OSError("cache down")
+        return real(self, task_id)
+
+    with patch.object(KombuBackend, "is_revoked", flaky):
+        kept.queue()
+        with start_worker(celery_app, pool="solo", perform_ping_check=False, shutdown_timeout=60):
+            assert kept.async_result.get(timeout=15) == "KEPT"
+            wait_for(lambda: Job.get_queue_size() == 0)
+    assert celery_app.AsyncResult(terminated_id).state != "SUCCESS"
 
 
 def test_progress_and_cooperative_cancellation(transactional_db, celery_app, celery_worker, reset_queue):
