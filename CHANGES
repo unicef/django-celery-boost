@@ -1,4 +1,4 @@
-0.9.0
+0.10.0
 ----------
 * add RabbitMQ (any non-Redis kombu transport) support: broker specific operations moved to `django_celery_boost.backends`; on non-Redis brokers progress tracking, cooperative cancellation and terminated-task markers use a shared Django cache (`CELERY_BOOST_TRACKING_CACHE`, `CELERY_BOOST_REVOKED_TTL`)
 * `terminate()` of a queued task on RabbitMQ flags the task and the worker discards it (`task_received` hook); queue position and queue entries are not available there
@@ -10,6 +10,9 @@
 * the TTL of the cache indexes is refreshed; add `django_celery_boost.W002` (`task_track_started` off) and `django_celery_boost.W003` (cache that evicts at 300 entries) checks
 * `terminate()` and `revoke()` also flag tasks that are not waiting in the queue (RETRY, acks_late requeue) on RabbitMQ; the worker hook matches `request.type`, so `shadow_name` cannot skip the check; add the `django_celery_boost.E001` check for an unknown `CELERY_BOOST_TRACKING_CACHE`
 * only Redis and RabbitMQ are supported; other transports log a warning. Tested with Celery 5.4 and latest, RabbitMQ 4.3
+
+0.9.0
+----------
 * Breaking: `revoke()` now clears `curr_async_result_id` and detaches the AsyncResult (returning `NOT_SCHEDULED`) after broadcasting the revoke, so a task stuck in `STARTED` after worker loss can be queued again
 * Breaking: `revoke()` now returns the resulting task status instead of `None`
 * Admin Revoke and Terminate actions are no longer limited to tasks present in the Redis queue; they are available for any scheduled task
