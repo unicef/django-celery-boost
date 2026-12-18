@@ -184,7 +184,7 @@ def test_worker_discards_terminated_task(kombu_backend):
     task_id = str(uuid4())
     sender = mock.Mock(app=kombu_backend.app)
     request = mock.Mock(id=task_id)
-    request.name = BOOST_TASK
+    request.type = BOOST_TASK
 
     with mock.patch("django_celery_boost.worker.get_backend", return_value=kombu_backend):
         discard_terminated(sender=sender, request=request)
@@ -198,7 +198,7 @@ def test_worker_discards_terminated_task(kombu_backend):
 
 def test_worker_only_checks_boost_tasks(kombu_backend):
     request = mock.Mock(id=str(uuid4()))
-    request.name = "some.other.task"
+    request.type = "some.other.task"
     with (
         mock.patch("django_celery_boost.worker.get_backend", return_value=kombu_backend),
         mock.patch.object(kombu_backend, "is_revoked", side_effect=AssertionError) as is_revoked,
@@ -213,7 +213,7 @@ def test_worker_only_checks_boost_tasks(kombu_backend):
 def test_worker_retries_when_store_is_unavailable(kombu_backend, settings):
     task_id = str(uuid4())
     request = mock.Mock(id=task_id)
-    request.name = BOOST_TASK
+    request.type = BOOST_TASK
     kombu_backend.discard_queued("boost_memory", "revoked", task_id)
     real = kombu_backend.is_revoked
     calls = []
@@ -240,7 +240,7 @@ def test_worker_fails_closed_when_store_stays_unavailable(kombu_backend, setting
     """A terminated task must not run because the revocation store is down."""
     settings.CELERY_BOOST_REVOKED_CHECK_TIMEOUT = 0.05
     request = mock.Mock(id=str(uuid4()))
-    request.name = BOOST_TASK
+    request.type = BOOST_TASK
     with (
         mock.patch("django_celery_boost.worker.get_backend", return_value=kombu_backend),
         mock.patch.object(kombu_backend, "is_revoked", side_effect=OSError("cache down")),
@@ -255,7 +255,7 @@ def test_worker_fails_closed_when_store_stays_unavailable(kombu_backend, setting
 def test_worker_ignores_redis_backend():
     backend = mock.Mock(supports_queue_removal=True)
     request = mock.Mock(id=str(uuid4()))
-    request.name = BOOST_TASK
+    request.type = BOOST_TASK
     with mock.patch("django_celery_boost.worker.get_backend", return_value=backend):
         discard_terminated(sender=mock.Mock(), request=request)
     backend.is_revoked.assert_not_called()
@@ -602,3 +602,71 @@ def test_is_queued_skips_other_tasks(db):
         assert job.is_queued() is True
     with mock.patch.object(type(Job.queue_backend), "queue_entries", return_value=[other]):
         assert job.is_queued() is False
+
+
+def test_worker_uses_registered_name_not_shadow_name(kombu_backend):
+    """``shadow_name`` replaces ``request.name``: the check must not be skipped."""
+    task_id = str(uuid4())
+    request = mock.Mock(id=task_id)
+    request.type = BOOST_TASK
+    request.name = "shadow.display.name"
+    kombu_backend.discard_queued("boost_memory", "revoked", task_id)
+    with mock.patch("django_celery_boost.worker.get_backend", return_value=kombu_backend):
+        discard_terminated(sender=mock.Mock(), request=request)
+    assert task_id in worker_state.revoked
+    worker_state.revoked.discard(task_id)
+
+
+@pytest.mark.parametrize("state", ["STARTED", "RETRY"])
+def test_generic_terminate_flags_active_task(generic_job, state):
+    """A RETRY (or acks_late requeued) task may come back: it is flagged too."""
+    task_id = generic_job.curr_async_result_id
+    with mock.patch("celery.result.AsyncResult.state", new_callable=mock.PropertyMock, return_value=state):
+        assert generic_job.terminate() == Job.REVOKED
+    assert Job.queue_backend.is_revoked(task_id)
+    assert generic_job.curr_async_result_id is None
+
+
+def test_generic_revoke_flags_task(generic_job):
+    task_id = generic_job.curr_async_result_id
+    with mock.patch("celery.result.AsyncResult.state", new_callable=mock.PropertyMock, return_value="STARTED"):
+        generic_job.revoke()
+    assert Job.queue_backend.is_revoked(task_id)
+
+
+def test_generic_terminate_fails_before_clearing_when_marker_cannot_be_stored(generic_job):
+    task_id = generic_job.curr_async_result_id
+    with (
+        mock.patch("celery.result.AsyncResult.state", new_callable=mock.PropertyMock, return_value="STARTED"),
+        mock.patch.object(type(Job.queue_backend), "mark_revoked", side_effect=OSError("cache down")),
+        pytest.raises(OSError, match="cache down"),
+    ):
+        generic_job.terminate()
+    generic_job.refresh_from_db()
+    assert generic_job.curr_async_result_id == task_id
+
+
+def test_mark_revoked_is_a_noop_when_messages_can_be_removed():
+    backend = RedisBackend(Celery("r", broker="redis://localhost:6379/0", set_as_current=False))
+    backend.mark_revoked("revoked", "x")  # nothing to do, no connection needed
+    assert backends.QueueBackend.mark_revoked(backend, "revoked", "x") is None
+
+
+def test_model_errors_on_unknown_tracking_cache(memory_app, settings):
+    memory_app.conf.task_track_started = True
+    settings.CELERY_BOOST_TRACKING_CACHE = "sharde"  # typo
+    with mock.patch.object(Job, "_celery_app", memory_app):
+        errors = Job._check_tracking_store()
+    assert [e.id for e in errors] == ["django_celery_boost.E001"]
+    assert "sharde" in errors[0].msg
+    assert "default" in errors[0].hint
+
+
+@pytest.mark.redis_only
+def test_model_errors_on_unknown_tracking_cache_on_redis(settings):
+    settings.CELERY_BOOST_TRACKING_CACHE = "sharde"
+    Job.celery_app._boost_backend = None
+    try:
+        assert [e.id for e in Job._check_tracking_store()] == ["django_celery_boost.E001"]
+    finally:
+        Job.celery_app._boost_backend = None

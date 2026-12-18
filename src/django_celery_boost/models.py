@@ -192,6 +192,16 @@ class CeleryTaskModel(models.Model):
             backend = cls.queue_backend
             if isinstance(backend.store, CacheStore):
                 alias = backend.store.alias
+                if alias not in settings.CACHES:
+                    # without it every tracking/revocation call fails (and workers discard tasks)
+                    return [
+                        checks.Error(
+                            "'%s': CELERY_BOOST_TRACKING_CACHE refers to the unknown cache '%s'." % (cls._meta, alias),
+                            hint="Use one of the aliases defined in settings.CACHES: %s."
+                            % ", ".join(sorted(settings.CACHES)),
+                            id="django_celery_boost.E001",
+                        )
+                    ]
                 config = settings.CACHES[alias]
                 engine = config["BACKEND"]
                 if engine.endswith(("LocMemCache", "DummyCache")):
@@ -453,6 +463,8 @@ class CeleryTaskModel(models.Model):
         result = self.async_result
         old_id = result.id if result else self.curr_async_result_id
         if result is not None:
+            # a message that comes back (RETRY, requeue) must not run, even with no worker online
+            self.queue_backend.mark_revoked(self.celery_task_revoked_queue, str(old_id))
             result.revoke(wait=wait, timeout=timeout)
             try:
                 result.forget()
@@ -485,6 +497,9 @@ class CeleryTaskModel(models.Model):
             self.curr_async_result_id = None
             st = self.CANCELED
         elif self.async_result:
+            # A task in RETRY, or STARTED with ``acks_late`` after a worker crash, may be waiting in
+            # the queue again: flag it so that it does not run when a worker comes back.
+            self.queue_backend.mark_revoked(self.celery_task_revoked_queue, str(self.curr_async_result_id))
             self.async_result.revoke(terminate=True, signal="SIGKILL", wait=wait, timeout=timeout)
             self.curr_async_result_id = None
             st = self.REVOKED

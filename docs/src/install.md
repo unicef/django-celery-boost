@@ -87,6 +87,9 @@ does not guess: it never reports `QUEUED` or `MISSING`. `is_queued()` returns
   be queued again.
 * `terminate()` also broadcasts `revoke(terminate=True)`, so a task that already
   started is stopped even if it still reads `PENDING`.
+* `terminate()` and `revoke()` flag the task in the tracking store whatever its
+  state, because a task in `RETRY`, or running with `acks_late` when its worker
+  crashed, can be delivered again. The worker then discards it.
 
 ### Tracking store (RabbitMQ)
 
@@ -94,7 +97,9 @@ Tracking data and the revoked-task markers live in a Django cache. This has
 consequences:
 
 * It **must be shared** between web and worker processes (not `LocMemCache` or
-  `DummyCache`): check `django_celery_boost.W001`.
+  `DummyCache`): check `django_celery_boost.W001`. An unknown
+  `CELERY_BOOST_TRACKING_CACHE` alias is an error (`django_celery_boost.E001`):
+  without it every worker would discard the tasks after the retry timeout.
 * A cache may evict entries. An evicted revoked-task marker lets a terminated
   task run. Use a cache with enough room for the number of queued tasks:
   Redis/Memcached with a suitable `maxmemory` policy, or set

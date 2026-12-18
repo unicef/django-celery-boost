@@ -23,8 +23,6 @@ Settings:
     Seconds a revoked-task marker is kept in the cache store (default: 7 days).
 """
 
-from __future__ import annotations
-
 import json
 import logging
 from abc import ABC, abstractmethod
@@ -209,6 +207,14 @@ class QueueBackend(ABC):
     @abstractmethod
     def purge(self, queue: str) -> None: ...
 
+    def mark_revoked(self, revoked_key: str, task_id: str) -> None:  # noqa: B027
+        """Flag a task so that a worker never runs it, wherever its message is.
+
+        Needed when the message cannot be removed from the broker and may come back
+        (RETRY, requeue after a worker crash with ``acks_late``). No-op when the
+        broker can remove messages.
+        """
+
     @abstractmethod
     def discard_queued(self, queue: str, revoked_key: str, task_id: str) -> None:
         """Make sure a task that is still waiting in ``queue`` will never run."""
@@ -320,10 +326,13 @@ class KombuBackend(QueueBackend):
 
         return f"{CELERY_BOOST_TRACKING_KEY_PREFIX}:revoked:{task_id}"
 
-    def discard_queued(self, queue: str, revoked_key: str, task_id: str) -> None:
+    def mark_revoked(self, revoked_key: str, task_id: str) -> None:
         ttl = getattr(settings, "CELERY_BOOST_REVOKED_TTL", DEFAULT_REVOKED_TTL)
         self.store.hash_set(self._revoked_marker(task_id), "revoked", "1", ttl)
         self.store.set_add(revoked_key, task_id, ttl)
+
+    def discard_queued(self, queue: str, revoked_key: str, task_id: str) -> None:
+        self.mark_revoked(revoked_key, task_id)
         try:
             # Workers that already hold the message drop it. ``terminate`` also stops a task
             # that already started but is still reported PENDING (``task_track_started`` off).

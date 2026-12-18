@@ -1,7 +1,5 @@
 """Worker side hooks."""
 
-from __future__ import annotations
-
 import logging
 import time
 from typing import Any
@@ -70,10 +68,12 @@ def discard_terminated(sender: Any = None, request: Any = None, **kwargs: Any) -
 
     If the revocation store stays unavailable the task is discarded as well: running a task
     the user asked to cancel is worse than failing one that can be queued again.
+
+    ``request.type`` is the registered task name; ``request.name`` can be replaced by ``shadow_name``.
     """
     try:
         backend = get_backend(sender.app)
-        if backend.supports_queue_removal or request.name not in boost_task_names():
+        if backend.supports_queue_removal or request.type not in boost_task_names():
             return
         revoked = _is_revoked(backend, request.id)
         if revoked is None:
