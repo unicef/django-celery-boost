@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from typing import Any, Sequence
 
 from admin_extra_buttons.decorators import button
@@ -13,6 +14,8 @@ from django.urls import reverse
 
 from django_celery_boost.models import CeleryTaskModel
 from django_celery_boost.utils import get_flower_address
+
+logger = logging.getLogger(__name__)
 
 
 class CeleryTaskModelAdmin(ExtraButtonsMixin, admin.ModelAdmin):
@@ -177,12 +180,18 @@ class CeleryTaskModelAdmin(ExtraButtonsMixin, admin.ModelAdmin):
         ctx = self.get_common_context(request, pk, title=f"Confirm termination request for {obj}")
 
         def doit(request: "HttpRequest") -> HttpResponseRedirect:
-            result = obj.terminate()
             redirect_url = reverse(
                 "%s:%s_%s_change" % (self.admin_site.name, obj._meta.app_label, obj._meta.model_name),
                 args=(obj.pk,),
                 current_app=self.admin_site.name,
             )
+            try:
+                result = obj.terminate()
+            except Exception as e:  # noqa: BLE001
+                # nothing was changed (the task id is kept): it can be retried
+                logger.exception(e)
+                self.message_user(request, f"Cannot terminate the task, try again: {e}", messages.ERROR)
+                return HttpResponseRedirect(redirect_url)
             self.message_user(request, str(result), messages.SUCCESS)
 
             return HttpResponseRedirect(redirect_url)

@@ -16,5 +16,6 @@ uv.lock
 !.pre-commit-config.yaml
 !bandit.yaml
 coverage.xml
+coverage-rabbitmq.xml
 Makefile
 src/django_celery_boost/version.py

@@ -29,6 +29,24 @@ def process_job(self, pk, version=None):
         elapsed = time.time() - start
         return {"loops": job.value, "elapsed": elapsed}
 
+    elif job.op == "track":
+        # progress tracking + cooperative cancellation. The record learns its task id
+        # only after queue() published the message: wait for it.
+        for _ in range(40):
+            current = Job.get_current()
+            if current:
+                job = current
+                break
+            time.sleep(0.25)
+        job.set_total(job.value)
+        for i in range(1, job.value + 1):
+            if job.is_termination_requested:
+                job.cancel()
+                return "canceled"
+            job.set_progress(i)
+            time.sleep(0.5)
+        return "done"
+
     elif job.op == "sleep":
         time.sleep(job.value)
 

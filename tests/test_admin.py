@@ -181,3 +181,27 @@ def test_progress_info(db):
     job.set_total(100)
     job.set_progress(75)
     assert admin.progress_info(job) == "75/100"
+
+
+def test_celery_queue_already_active(django_app, std_user, job):
+    """The queue action reports a task that is active but not waiting in the queue."""
+    url = reverse("admin:demo_job_celery_queue", args=[job.pk])
+    with user_grant_permission(std_user, ["demo.queue_job", "demo.change_job"]):
+        with mock.patch.object(Job, "task_status", Job.STARTED):
+            res = django_app.get(url, user=std_user)
+            res = res.forms[1].submit().follow()
+    assert "Task already queued" in [m.message for m in res.context["messages"]]
+
+
+@pytest.mark.parametrize("action", ["queue", "revoke", "terminate"])
+def test_celery_actions_on_terminated_task(django_app, std_user, job, action):
+    url = reverse(f"admin:demo_job_celery_{action}", args=[job.pk])
+    job.curr_async_result_id = "00000000-0000-0000-0000-000000000000"
+    job.save()
+    with user_grant_permission(std_user, [f"demo.{action}_job", "demo.change_job"]):
+        with (
+            mock.patch.object(Job, "is_terminated", return_value=True),
+            mock.patch.object(Job, "is_queued", return_value=False),
+        ):
+            res = django_app.get(url, user=std_user).follow()
+    assert [m.message for m in res.context["messages"]] == ["Task is already terminated."]

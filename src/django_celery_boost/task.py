@@ -6,7 +6,7 @@ from django.apps import apps
 
 
 class ApplyCallable(Protocol):
-    def __call__(self, *args: Any, **kwargs: Any) -> AsyncResult: ...
+    def __call__(self, *args: Any, **kwargs: Any) -> AsyncResult: ...  # pragma: no cover
 
 
 def _apply(apply_method: ApplyCallable, *args: Any, **kwargs: Any) -> AsyncResult:

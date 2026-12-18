@@ -47,6 +47,15 @@ jobs:
         image: redis
         ports:
           - 16379:6379
+      rabbitmq:
+        image: rabbitmq:4
+        ports:
+          - 15672:5672
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
       postgres:
         image: postgres
         ports:
@@ -61,7 +70,7 @@ jobs:
     strategy:
       max-parallel: 1
       matrix:
-        cfg: [ "d52-py313", "d60-py313", "d61-py314", ]
+        cfg: [ "d52-py313", "d52-py313-c54", "d60-py313", "d61-py314", ]
 
       fail-fast: true
     needs: [ changes ]
@@ -108,6 +117,18 @@ jobs:
       - name: Setup test suite
         run: tox run -vv --notest --skip-missing-interpreters false -e ${{ matrix.cfg }}
 
+      # Both runs write coverage.xml: keep the RabbitMQ report under another
+      # name and run Redis last, then upload both (Codecov merges them).
+      - name: Run test suite ${{ matrix.cfg }} (RabbitMQ broker)
+        env:
+          CELERY_BROKER_URL: amqp://guest:guest@localhost:15672//
+          CELERY_RESULT_BACKEND: redis://localhost:16379/0
+          # tracking data and revocation markers must be shared with the workers
+          CACHE_LOCATION: redis://localhost:16379/1
+        run: |
+          tox -e ${{ matrix.cfg }} -- tests --cov-fail-under=0
+          mv coverage.xml coverage-rabbitmq.xml
+
       - name: Run test suite ${{ matrix.cfg }}
         run: tox -e ${{ matrix.cfg }}
 
@@ -125,7 +146,7 @@ jobs:
           env_vars: OS,PYTHON
           fail_ci_if_error: true
           flags: unittests
-          files: ./coverage.xml
+          files: ./coverage.xml,./coverage-rabbitmq.xml
           verbose: false
           token: ${{ secrets.CODECOV_TOKEN }}
           name: codecov-${{env.GITHUB_REF_NAME}}

@@ -43,14 +43,28 @@ def pytest_configure(config):
     DjangoWorkerFixup.install = lambda x: None
 
 
+def _is_redis_broker() -> bool:
+    return os.environ.get("CELERY_BROKER_URL", "redis://").startswith(("redis", "rediss"))
+
+
+def pytest_collection_modifyitems(config, items):
+    """Skip tests that only make sense with a given broker."""
+    redis = _is_redis_broker()
+    for item in items:
+        if "redis_only" in item.keywords and not redis:
+            item.add_marker(pytest.mark.skip(reason="requires a Redis broker"))
+        if "amqp_only" in item.keywords and redis:
+            item.add_marker(pytest.mark.skip(reason="requires a RabbitMQ (non Redis) broker"))
+
+
 @pytest.fixture(autouse=True)
 def reset_queue():
     from demo.models import Job
 
     Job.purge()
-    with Job.celery_app.pool.acquire(block=True) as conn:
-        conn.default_channel.client.delete(CELERY_TASK_DEFAULT_QUEUE)
-        conn.default_channel.client.delete(CELERY_TASK_REVOKED_QUEUE)
+    backend = Job.queue_backend
+    backend.purge(CELERY_TASK_DEFAULT_QUEUE)
+    backend.revoked_clear(CELERY_TASK_REVOKED_QUEUE)
 
 
 @pytest.fixture
